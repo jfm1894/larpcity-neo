@@ -70,3 +70,12 @@ upstream/0136-dxvk-nvidia-not-amd-3541.patch
 upstream/0138-interface-bars-ultrawide-1266.patch
 # #732 (Cache: none): under Wine, LARP_PIPELINE_BLOBS=0 keeps vkd3d-proton's own cache.
 upstream/0139-wine-blobs-off-keeps-vkd3d-cache-732.patch
+# #4011 ... #3328 (Cache: none): the seven of 0140-0150 that apply here. 0143 (#4927) and 0148 (#3431) do not apply;
+# 0147 (#4409) and 0149 (#2911) apply but in other functions of this source, so they are left out.
+upstream/0140-host-barrier-retains-twins-4011.patch
+upstream/0141-pages-past-directory-unmapped-4974.patch
+upstream/0142-meshlet-decode-bounds-nan-2004.patch
+upstream/0144-through-layouts-checked-1998.patch
+upstream/0145-wcheap-write-locks-balanced-5591.patch
+upstream/0146-copyback-subresource-footprints-5681.patch
+upstream/0150-wcdemand-failed-allocations-3328.patch

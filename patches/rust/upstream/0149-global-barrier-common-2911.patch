@@ -1,0 +1,70 @@
+Upstream larp fix carried by Neo: global barriers from a non-common access to COMMON refused (#2911)
+
+Purpose: Before, a global barrier pairing a non-common texture before-access with ACCESS_COMMON after-access reached the host (D3D12 debug layer id 1331). Now Global::global_takes refuses it, so Read::host_access rewrites it to ACCESS_COMMON on both sides.
+Roadmap: none (design/LESSONS-FROM-LARP.md part (d), D.1): a fix reviewed and merged upstream after the pin.
+Switch: none (on, as upstream).
+Quality: none expected.
+Cache: none (barriers.rs; not in the shader cache key).
+Measured: Upstream: its unit tests (global_takes_rejects_non_common_layout_transitions_to_common, host_access_rewrites_depth_stencil_write_to_common_global_barrier). Here: applies in series order after 0139, each hunk in the function it has upstream; the whole larp-gpu lib suite passes on the release line with it; not run in-game. First found to apply by @al-elessar (larpcity-neo #90).
+Upstream: larpcity/larp #2911, commit fcd49b93, a merge commit; taken whole with `git diff -U1 fcd49b93^1 fcd49b93`.
+Applies-to: release 06c7b857, in the order of its series. Not the AMD line: the diff applies to 15c6efcd's barriers.rs, but its test hunk lands in `mod stats`, not `mod tests`, so it is left out.
+Moves-to-C++: when the module's port is used at run time; then it is dropped.
+
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 6023185b..26193519 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -448,5 +448,2 @@ impl Global {
+         let [before, after] = self.access;
+-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
+-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
+-        }
+         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+@@ -454,3 +451,10 @@ impl Global {
+         }
+-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
++        if before == ACCESS_COMMON {
++            return after == ACCESS_COMMON;
++        }
++        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
++        if after == ACCESS_COMMON {
++            return (before & all_textures) & !LAYOUTS[0] == 0;
++        }
++        let textures = (before | after) & all_textures;
+         LAYOUTS.iter().any(|layout| textures & !layout == 0)
+@@ -1660,2 +1664,35 @@ mod tests {
+     }
++
++    #[test]
++    fn global_takes_rejects_non_common_layout_transitions_to_common() {
++        const ACCESS_RENDER_TARGET: u32 = 0x8;
++        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
++        const ACCESS_RESOLVE_DEST: u32 = 0x1000;
++        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
++
++        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
++
++        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
++        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
++        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
++        assert!(g([0x2, ACCESS_COMMON]).global_takes());
++    }
++
++    #[test]
++    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
++        let mut r = Read::default();
++        r.take(Global {
++            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
++            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
++        });
++        r.host_access();
++        assert_eq!(r.kept.len(), 1);
++        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
++        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
++        assert_eq!(r.any_access, 1);
++    }
+ }

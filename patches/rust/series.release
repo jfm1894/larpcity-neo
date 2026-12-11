@@ -79,6 +79,18 @@ upstream/0137-frame-cap-live-change-3556.patch
 upstream/0138-interface-bars-ultrawide-1266.patch
 # #732 (Cache: none): under Wine, LARP_PIPELINE_BLOBS=0 keeps vkd3d-proton's own cache.
 upstream/0139-wine-blobs-off-keeps-vkd3d-cache-732.patch
+# #4011 ... #3328 (Cache: none): eleven larp-gpu fixes merged upstream after the pin (found by al-elessar on #90).
+upstream/0140-host-barrier-retains-twins-4011.patch
+upstream/0141-pages-past-directory-unmapped-4974.patch
+upstream/0142-meshlet-decode-bounds-nan-2004.patch
+upstream/0143-bvh-prebuild-guards-4927.patch
+upstream/0144-through-layouts-checked-1998.patch
+upstream/0145-wcheap-write-locks-balanced-5591.patch
+upstream/0146-copyback-subresource-footprints-5681.patch
+upstream/0147-slfg-kept-inputs-retired-4409.patch
+upstream/0148-last-two-static-samplers-3431.patch
+upstream/0149-global-barrier-common-2911.patch
+upstream/0150-wcdemand-failed-allocations-3328.patch
 
 # Open (not merged) upstream changes, each OFF behind a switch until it is gated here. Only those whose
 # code is exactly the release's while the switch is off; the others are in series.release-open-extra.

@@ -1,0 +1,80 @@
+Upstream larp fix carried by Neo: evicted frame-generation inputs retired, Wine MFG log spam suppressed (#4409)
+
+Purpose: Before, frame generation through Streamline kept tagged input textures past the frames that could still use them, and under Wine logged setDynamicMFGParams failures every present. Now kept inputs are limited to the proxy swapchain's depth plus two frames in flight and the evicted ones retired; that one Wine log line is suppressed.
+Roadmap: none (design/LESSONS-FROM-LARP.md part (d), D.1): a fix reviewed and merged upstream after the pin.
+Switch: none (on, as upstream).
+Quality: none expected.
+Cache: none (slfg.rs; not in the shader cache key).
+Measured: Upstream: its unit tests (kept_limit_scales_with_swapchain_buffers_and_saturates, suppresses_only_wine_rsync_dynamic_mfg_noise). Here: applies in series order after 0139, each hunk in the function it has upstream; the whole larp-gpu lib suite passes on the release line with it; not run in-game. First found to apply by @al-elessar (larpcity-neo #90).
+Upstream: larpcity/larp #4409, commit c682b660, taken whole with `git diff -U1 c682b660^ c682b660`.
+Applies-to: release 06c7b857, in the order of its series. Not the AMD line: the diff applies to 15c6efcd's slfg.rs, but in another function (`default_adapter`, not `first_tried`), so it is left out.
+Moves-to-C++: when the module's port is used at run time; then it is dropped.
+
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index ad6f0da2..febc6f67 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -420,2 +420,8 @@ fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
+ 
++/// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
++/// Wine/dxvk-nvapi, which lacks `NvAPI_D3D_SetReflexSync`.
++fn is_wine_rsync_mfg_noise(text: &str) -> bool {
++    text.contains("setDynamicMFGParams failed")
++}
++
+ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
+@@ -431,2 +437,12 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
+     }
++    if is_wine_rsync_mfg_noise(text) && crate::host::on_wine() {
++        static ONCE: std::sync::Once = std::sync::Once::new();
++        ONCE.call_once(|| {
++            tracing::warn!(
++                target: "streamline",
++                "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
++            );
++        });
++        return;
++    }
+     static SAID: AtomicU64 = AtomicU64::new(0);
+@@ -980,4 +996,6 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+         state.kept.push(f.keep);
+-        if state.kept.len() > 4 {
+-            state.kept.remove(0);
++        let keep_limit = kept_limit(buffers());
++        while state.kept.len() > keep_limit {
++            let old = state.kept.remove(0);
++            crate::host::retire(old);
+         }
+@@ -990,2 +1008,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+ 
++/// Keeps enough prior tagged input textures alive to cover the proxy
++/// swapchain depth plus two frames in flight.
++fn kept_limit(swapchain_buffers: u32) -> usize {
++    (swapchain_buffers as usize).saturating_add(2)
++}
++
+ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+@@ -1280,2 +1304,23 @@ mod tests {
+     }
++
++    #[test]
++    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
++        assert_eq!(kept_limit(0), 2);
++        assert_eq!(kept_limit(2), 4);
++        assert_eq!(kept_limit(4), 6);
++        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
++    }
++
++    #[test]
++    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
++        assert!(is_wine_rsync_mfg_noise(
++            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
++        ));
++        assert!(!is_wine_rsync_mfg_noise(
++            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
++        ));
++        assert!(!is_wine_rsync_mfg_noise(
++            "sl.dlss_g: DLSS Frame Generation present failed"
++        ));
++    }
+ }
