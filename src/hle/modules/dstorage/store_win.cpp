@@ -661,9 +661,11 @@ void open(const Path& dir) {
       g_state.store(kReady, std::memory_order_release);
       write(*g_store, std::move(*files));
     } else {
+      // The error of the failed open, before fail_open() takes a lock and may change it.
+      const DWORD os = GetLastError();
       fail_open();
       LARP_LOG(Warn, "dstorage", "dstorage store: cannot be opened; nothing is stored or served",
-               log_arg("dir", start->dir.string()), log_arg("os", static_cast<u32>(GetLastError())));
+               log_arg("dir", start->dir.string()), log_arg("os", static_cast<u32>(os)));
     }
     return 0;
   };
