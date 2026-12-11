@@ -91,6 +91,10 @@ upstream/0147-slfg-kept-inputs-retired-4409.patch
 upstream/0148-last-two-static-samplers-3431.patch
 upstream/0149-global-barrier-common-2911.patch
 upstream/0150-wcdemand-failed-allocations-3328.patch
+# #5673 (Cache: none): frame generation's Present and the graphics queue's submissions serialized (#282).
+upstream/0151-graphics-queue-lock-5673.patch
+# #5145 (Cache: none): a retired staging slot's descriptor nulled before reuse (#158).
+upstream/0152-descriptor-retired-slots-5145.patch
 
 # Open (not merged) upstream changes, each OFF behind a switch until it is gated here. Only those whose
 # code is exactly the release's while the switch is off; the others are in series.release-open-extra.

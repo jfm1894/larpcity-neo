@@ -1,0 +1,82 @@
+Upstream larp fix carried by Neo: a retired staging slot's descriptor is nulled before the slot is reused (#5145; AMD line, adapted)
+
+Purpose: Before, when a staging view was retired, its slot in the shader-visible heap went back to the free list while the descriptor there still named the released resource, so a shader reading the slot before it was reused read freed memory (a page fault and device removal; larpcity-neo #158 on an RX 9070 XT fits it). Now a null view is written into the slot before it is returned.
+Roadmap: none (design/LESSONS-FROM-LARP.md part (d), D.1): a fix reviewed and merged upstream after the pin.
+Switch: none (on, as upstream).
+Quality: none expected.
+Cache: none (descriptor/host.rs, descriptor/stage.rs, shows.rs; not in the shader cache key).
+Measured: Upstream: the device test retired_slots_clear_the_descriptor_after_the_last_list (--features diagnostics, ignored). Here: applies in series order, each hunk in the function it has upstream; the larp-gpu lib suite passes on both lines. The device test could not create a D3D12 host on Windows 10 19045 here; @al-elessar ran it on Windows 11 (RTX 5090), where it passes, and fails with the fix's code taken out. Not run in-game. First carried by @al-elessar (al-elessar:fix/descriptor-retired-slots-5145, larpcity-neo #158).
+Upstream: larpcity/larp #5145, commit 3fe1d518, its code hunks (the device test left out), made on this line's source.
+Applies-to: amd 15c6efcd, in the order of its series.
+Moves-to-C++: when the module's port is used at run time (descriptor_stage_win.cpp, Ended, needs the same null write); then it is dropped.
+
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index bb6f14b..81842be 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -3975,4 +3975,16 @@ pub(crate) mod texture_check {
+ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
++    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
++}
++
++/// The title object may already have been freed when its staging slot retires.
++/// Consult the host resource still owned by the slot if its view needs the dimension.
++pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
++    write_null(view, at, |_| {
++        // SAFETY: the staging slot retains this host reference through the descriptor write.
++        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
++    });
++}
++
++fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
+     let Some(host) = host() else { return };
+-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+     // Unordered views: whether a buffer, and the title's view dimension.
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index f90af1f..b2be0cf 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -454,4 +454,7 @@ impl Drop for Ended {
+         {
+-            for &slot in &slots {
+-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
++            for f in &framed {
++                // Per-frame views describe placed memory inline. Their title object is never needed.
++                super::host::null_for(&f.view, cpu(heap, f.slot));
++                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
++                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+             }
+@@ -797,2 +800,15 @@ pub(crate) struct Kept {
+ 
++impl Drop for Kept {
++    fn drop(&mut self) {
++        if let Some(resource) = &self.staged.resource
++            && let Some(heap) = heap()
++        {
++            // Staged::drop publishes the slot to other threads and retires the resource.
++            // Replace the descriptor while we still own both.
++            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
++            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
++        }
++    }
++}
++
+ /// The kept views of table entries, by the entry's index, in pages made at
+diff --git a/crates/larp-gpu/src/shows.rs b/crates/larp-gpu/src/shows.rs
+index 9bded5f..13a8fb7 100644
+--- a/crates/larp-gpu/src/shows.rs
++++ b/crates/larp-gpu/src/shows.rs
+@@ -23,2 +23,5 @@ pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
+ 
++#[cfg(all(test, feature = "diagnostics"))]
++pub(crate) use on::shown_object;
++
+ /// The descriptor at `at` was written by `by`: a view of `object`, or one
+@@ -145,2 +148,7 @@ mod on {
+ 
++    #[cfg(test)]
++    pub(crate) fn shown_object(at: usize) -> Option<usize> {
++        record().as_ref()?.shown.get(&at).map(|s| s.object)
++    }
++
+     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {

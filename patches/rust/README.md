@@ -15,7 +15,7 @@ Rust", lists every patch with its reason and its measurement.
 | `series.amd` | the patches of the AMD flavor (`-DLARP_RUST_SRC=amd`), in order |
 | `series.release-open-extra` | applied after `series.release` only with `-DLARP_NEO_OPEN_EXTRA=ON`: open upstream changes whose code runs on the default path even with their switch off. Never in a release build |
 | `common/` | Neo's own patches that apply to both lines |
-| `release/`, `amd/` | patches for one line only (`amd/0113`, `amd/0114`, `amd/0116`, `amd/0119`, `amd/0125`, `amd/0127`: upstream fixes adapted to the AMD line's source) |
+| `release/`, `amd/` | patches for one line only (`amd/0113`, `amd/0114`, `amd/0116`, `amd/0119`, `amd/0125`, `amd/0127`, `amd/0152`: upstream fixes adapted to the AMD line's source) |
 | `upstream/` | fixes merged in upstream `larp` after the pinned commit, each taken whole from its commit |
 
 A series file has one patch path a line, relative to this folder; `#` starts a comment. A flavor with no

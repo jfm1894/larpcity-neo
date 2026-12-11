@@ -79,3 +79,6 @@ upstream/0144-through-layouts-checked-1998.patch
 upstream/0145-wcheap-write-locks-balanced-5591.patch
 upstream/0146-copyback-subresource-footprints-5681.patch
 upstream/0150-wcdemand-failed-allocations-3328.patch
+# #5673 (0151) does not apply to this line's host.rs.
+# #5145 (Cache: none): a retired staging slot's descriptor nulled before reuse (#158), without upstream's device test.
+amd/0152-descriptor-retired-slots-5145.patch
