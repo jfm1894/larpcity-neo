@@ -19,5 +19,5 @@ common/0008-table-list-records-3844.patch
 # Neo own (Test 3.1): the blob writer and the warm manifest.
 common/0005-blob-writer-keeps-up.patch
 common/0006-manifest-runtime-vars.patch
-# Neo own, AMD line only (Neo #76): the card vendor past a DXGI wrapper spoofing it.
+# Neo own, AMD line only (Neo #158): the card vendor past a DXGI wrapper spoofing it.
 amd/0001-real-vendor-past-dxgi-spoof.patch

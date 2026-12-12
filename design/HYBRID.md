@@ -366,7 +366,7 @@ Rules (the queue's README has them in full):
 
 | Patch | Switch, default | What and why | Quality | Cache | Measured |
 |---|---|---|---|---|---|
-| `amd/0001-real-vendor-past-dxgi-spoof` | `LARP_NEO_REAL_VENDOR`, **off** (the warning is always on) | Neo #76: OptiScaler as `bindxgi.dll` (`Dxgi = auto`) reports an AMD card as an RTX 4090 (`0x10de`), so `set_host_amd(false)` leaves the AMD shader workarounds off and pixel program `35dff73759428365` reads past the view heap (`0x887A0006`). Reads the card's vendor from the WDDM kernel by LUID (larp 5d817a33, PR #4637, open), warns once on a difference and, on, goes by it at every vendor check. | None unspoofed; on a spoofed AMD card, its AMD workarounds | None (the key holds the flags) | Unit tests 404 to 407; in game PENDING (#76 reporter) |
+| `amd/0001-real-vendor-past-dxgi-spoof` | `LARP_NEO_REAL_VENDOR`, **off** (the warning is always on) | Neo #158: OptiScaler as `bindxgi.dll` (`Dxgi = auto`) reports an AMD card as an RTX 4090 (`0x10de`), so `set_host_amd(false)` leaves the AMD shader workarounds off and pixel program `35dff73759428365` reads past the view heap (`0x887A0006`). Reads the card's vendor from the WDDM kernel by LUID (larp 5d817a33, PR #4637, open), warns once on a difference and, on, goes by it at every vendor check. | None unspoofed; on a spoofed AMD card, its AMD workarounds | None (the key holds the flags) | Unit tests 404 to 407; in game PENDING (#158 reporter) |
 
 The C++ start's side is `apps/larp/neo_switches.h`:
 

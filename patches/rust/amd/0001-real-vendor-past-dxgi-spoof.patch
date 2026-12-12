@@ -1,11 +1,11 @@
-Neo's own (AMD line): the card's vendor from the WDDM kernel, past a DXGI wrapper's spoofing (Neo #76)
+Neo's own (AMD line): the card's vendor from the WDDM kernel, past a DXGI wrapper's spoofing (Neo #158)
 
-Purpose: OptiScaler as bin\dxgi.dll with Dxgi = auto reports an AMD card as an NVIDIA GeForce RTX 4090 (0x10de) once it finds bin\dlss\nvngx_dlss.dll. The layer then calls set_host_amd(false) on an AMD card, so its AMD shader workarounds stay off (LARP_HEAP_FIRST_LANE, live quads, coherent views, BVH fences), and amdxc64.dll turns pixel program 35dff73759428365 into reads past the view heap: device removed (0x887A0006). Neo #76 (RX 9070 XT, three removals with that program's mesh pipeline 4cc64e0e379e2541 in flight, play.log reads "NVIDIA GeForce RTX 4090 vendor 0x10de" with an AMD driver). This reads the card's PCI vendor from gdi32's D3DKMTQueryAdapterInfo (KMTQAITYPE_PHYSICALADAPTERDEVICEIDS) for the adapter's LUID, says a difference once in the log whatever the switch, and with the switch on goes by it at every vendor check of host.rs, pipeline/samplers.rs and mfg.rs.
-Roadmap: none (Neo #76; larp #4425, #4583, #5417).
+Purpose: OptiScaler as bin\dxgi.dll with Dxgi = auto reports an AMD card as an NVIDIA GeForce RTX 4090 (0x10de) once it finds bin\dlss\nvngx_dlss.dll. The layer then calls set_host_amd(false) on an AMD card, so its AMD shader workarounds stay off (LARP_HEAP_FIRST_LANE, live quads, coherent views, BVH fences), and amdxc64.dll turns pixel program 35dff73759428365 into reads past the view heap: device removed (0x887A0006). Neo #158 (RX 9070 XT, three removals with that program's mesh pipeline 4cc64e0e379e2541 in flight, play.log reads "NVIDIA GeForce RTX 4090 vendor 0x10de" with an AMD driver). This reads the card's PCI vendor from gdi32's D3DKMTQueryAdapterInfo (KMTQAITYPE_PHYSICALADAPTERDEVICEIDS) for the adapter's LUID, says a difference once in the log whatever the switch, and with the switch on goes by it at every vendor check of host.rs, pipeline/samplers.rs and mfg.rs.
+Roadmap: none (Neo #158; larp #4425, #4583, #5417).
 Switch: LARP_NEO_REAL_VENDOR=1, default OFF. Off, only the warning is new. The same result without it: Dxgi = false under [Spoofing] in OptiScaler.ini, or dlss\ outside bin\.
 Quality: none on an unspoofed card. On a spoofed AMD card with the switch on: the AMD workarounds the card was meant to have, and no NVIDIA-only paths (Blackwell ptxas workaround, NVIDIA driver version, NVIDIA static samplers, MFG architecture).
 Cache: none. The shader cache key already holds the flags set_host_amd moves (shader_cache.rs: heap_first_lane_enabled, the BVH fences, LARP_NO_LIVE_QUADS as it comes out), so a spoofed run's translations are not reused once the vendor is right.
-Measured: cargo test -p larp-gpu --lib on 15c6efcd with series.amd: 404 to 407 passed (3 new), 0 failed. Not run on a spoofed AMD card here. PENDING: the #76 reporter's run with LARP_NEO_REAL_VENDOR=1 and OptiScaler as it is; upstream #5417's table has 0 crashes in 4 runs with the vendor right.
+Measured: cargo test -p larp-gpu --lib on 15c6efcd with series.amd: 404 to 407 passed (3 new), 0 failed. Not run on a spoofed AMD card here. PENDING: the #158 reporter's run with LARP_NEO_REAL_VENDOR=1 and OptiScaler as it is; upstream #5417's table has 0 crashes in 4 runs with the vendor right.
 Upstream: the kernel query is larp 5d817a33 (PR #4637 for #4583, OPEN when taken on 2026-12-10, not on main); upstream applies it unconditionally and also to set_host_amd's read only on its AMD release line (#5417). The switch and the once-only warning are Neo's.
 Applies-to: AMD 15c6efcd, after the rest of series.amd. Not in series.release (06c7b857 has no set_host_amd).
 Moves-to-C++: dropped when the AMD pin moves past upstream's fix, or when host.rs's device start is ported.
@@ -76,7 +76,7 @@ index 00000000..727207bb
 +//! runs an AMD card without its AMD shader workarounds (`set_host_amd(false)`: no
 +//! `LARP_HEAP_FIRST_LANE`, no live quads, no coherent views, no BVH fences), and `amdxc64.dll`
 +//! miscompiles pixel programs such as `35dff73759428365` into reads past the view heap: the
-+//! device is removed (`0x887A0006`; Neo #76, larp #4425, #4583, #5417).
++//! device is removed (`0x887A0006`; Neo #158, larp #4425, #4583, #5417).
 +//!
 +//! The kernel's ids are read through `gdi32.dll`'s `D3DKMTQueryAdapterInfo`
 +//! (`KMTQAITYPE_PHYSICALADAPTERDEVICEIDS`) for the adapter's LUID, which a user-mode DXGI wrapper
