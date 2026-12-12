@@ -10,6 +10,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/draw_ready.h"
+#include "larp/shader/emit/emit.h"
 
 namespace larp::gpu::draw {
 
@@ -51,6 +52,7 @@ struct EntriesReal {
     if (kept) state->held.push_back(held_ref(std::move(kept)));
   }
   std::optional<View> view(u64 handle) const { return descriptor::view(handle); }
+  static bool retain_constants() { return shader::emit::table_cbv_limit() != 0; }
   static std::optional<std::pair<u64, u32>> constant(const View& v) {
     if (const auto* c = std::get_if<descriptor::Constant>(&v)) return std::pair<u64, u32>{c->address, c->size};
     return std::nullopt;

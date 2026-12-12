@@ -32,6 +32,7 @@
 #include "larp/core/hash.h"
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
+#include "larp/gpu/neo_blobs.h"
 #include "larp/gpu/pipeline_parts.h"
 
 namespace larp::gpu::pipeline::blobs {
@@ -404,6 +405,8 @@ bool send(Job job) {
               next = std::move(s.jobs.front());
               s.jobs.pop_front();
             }
+            // LarpCity Neo (common/0005): the writer's priority for its queue.
+            neo::blobs::writer_pace(s.counts.queue.load(std::memory_order_relaxed));
             if (next.blob != nullptr) {
               write(next.dir, next.name, *next.blob, next.replace);
               forget(*next.pending, next.name, next.blob);
@@ -899,8 +902,11 @@ void save_soon() {
 
 void end() {
   const auto began = Clock::now();
-  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < std::chrono::seconds(2))
-    Sleep(10);
+  // LarpCity Neo (common/0005): up to LARP_NEO_BLOB_FLUSH_S with the switch on, 2 s as the release without.
+  const auto limit = std::chrono::seconds(neo::blobs::end_wait(state().counts.queue.load(std::memory_order_relaxed)));
+  while (state().counts.queue.load(std::memory_order_relaxed) > 0 && Clock::now() - began < limit) Sleep(10);
+  neo::blobs::ended(state().counts.queue.load(std::memory_order_relaxed),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began));
   say("the end");
 }
 

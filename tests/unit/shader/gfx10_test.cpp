@@ -99,3 +99,26 @@ TEST(gfx10_sp3_text) {
   CHECK(g::operand_text(g::Operand::vector(2, 3)) == "v[2:4]" && g::operand_text(g::Operand::constant(240)) == "0.5");
   CHECK(g::operand_text(g::Operand::constant(193)) == "-1" && g::operand_text(g::Operand::attr(3, 1, false)) == "attr3.y");
 }
+
+// gfx10/mod.rs scan_features_detects_bvh_perm_movrel_and_backward_branch_fail_closed (Neo patch upstream/0108).
+TEST(gfx10_scan_features) {
+  using F = g::CodeFeatures;
+  CHECK(g::scan_features(bytes({0xBF85'0002, 0x0600'0200, 0xBF81'0000, 0x0E00'0200, 0xBF81'0000})) == F{});
+  CHECK(g::scan_features(bytes({0x0600'0200, 0xBF82'FFFE, 0xBF81'0000})) == (F{false, false, true}));
+  CHECK(g::scan_features(bytes({0xD400'0000u | (0x344u << 16), 0x0402'0000, 0xBF81'0000})) == (F{false, true, false}));
+  CHECK(g::scan_features(bytes({0x7E00'0000u | (0x43u << 9) | 256, 0xBF81'0000})) == (F{false, true, false}));
+  CHECK(g::scan_features(bytes({0xF000'0000u | (0x67u << 18) | 1, 0, 0xBF81'0000})) == (F{true, false, false}));
+  // s_setpc_b64 reached before the s_getpc_b64 and add that make it a far jump back.
+  const auto far_back = bytes({0xBF84'0001, 0xBF82'0003, 0xBE80'0000u | (2u << 16) | (0x1Fu << 8),
+                               0x8000'0000u | (2u << 16) | (0xFFu << 8) | 2, static_cast<u32>(-8), 0xBE80'0000u | (0x20u << 8) | 2});
+  CHECK(g::decode(far_back).has_value());
+  CHECK(g::scan_features(far_back) == (F{false, false, true}));
+  // Fail-closed.
+  CHECK(g::scan_features({}) == F::all());
+  const u8 three[3] = {0, 1, 2};
+  CHECK(g::scan_features(three) == F::all());
+  CHECK(g::scan_features(bytes({0xF000'0000u | (0x67u << 18) | 1})) == F::all());
+  const auto overlap = bytes({0xBF84'0001, 0x8000'0000u | (2u << 16) | (0xFFu << 8) | 2, 0xBF81'0000, 0xBF81'0000});
+  CHECK(!g::decode(overlap).has_value());
+  CHECK(g::scan_features(overlap) == F::all());
+}

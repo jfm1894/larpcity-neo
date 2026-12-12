@@ -8,11 +8,13 @@
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <mutex>
 #include <string_view>
 
 #include "larp/core/log.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 
 namespace larp::gpu::heapfeed {
@@ -70,6 +72,7 @@ constexpr const char* kStagingName = "upload memory of the fed graphics heap";
 struct Feed {
   std::optional<Heap> heap;
   std::vector<Queued> queued;
+  usize head = 0;  // Moved-from prefix. Always leave a live back() for push_queued or empty the vector.
   Staging staging{kStagingName, uploads_made};
   // The ranges the card alone writes, [from, to), sorted and apart
   // (cards_own).
@@ -184,17 +187,37 @@ void lie_line(f64 frames) {
   if (const auto text = lie_text(c, frames)) log_text(Level::Info, kModule, *text);
 }
 
-// The copies queued, drained for submission `number`, and the card buffer;
-// none where nothing is queued.
-std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number) {
+// The first `most` copies queued, drained for submission `number`, and the
+// card buffer; none where nothing is queued. The rest stay queued, ahead of
+// what is queued after.
+std::optional<std::pair<std::vector<Queued>, Kept>> drain(u64 number, usize most = ~usize{0}) {
+  const bool cursor = most != ~usize{0} && perf_flags::opt_feed_cursor();
   std::optional<std::pair<std::vector<Queued>, Kept>> out;
   {
     const std::lock_guard guard(g_feed_mu);
     Feed& feed = g_feed;
     g_queued.store(false, std::memory_order_release);
     if (feed.queued.empty()) return std::nullopt;
-    std::vector<Queued> copies = std::move(feed.queued);
-    feed.queued = {};
+    std::vector<Queued> copies;
+    const auto first = feed.queued.begin() + static_cast<std::ptrdiff_t>(feed.head);
+    if (feed.queued.size() - feed.head <= most) {
+      if (feed.head != 0) feed.queued.erase(feed.queued.begin(), first);
+      feed.head = 0;
+      copies = std::move(feed.queued);
+      feed.queued = {};
+    } else {
+      const auto cut = first + static_cast<std::ptrdiff_t>(most);
+      copies.assign(std::make_move_iterator(first), std::make_move_iterator(cut));
+      feed.head += most;
+      // Charge a compaction to at least as many entries already sent. Even
+      // with continuous appends, consumed storage stays below the live tail.
+      if (!cursor || feed.head >= feed.queued.size() - feed.head) {
+        feed.queued.erase(feed.queued.begin(), cut);
+        feed.head = 0;
+      }
+      // push_queued says so only of an empty queue.
+      g_queued.store(true, std::memory_order_release);
+    }
     take_queued_pieces(copies, [&](std::optional<usize> arena) { feed.staging.taken(arena, number); });
     if (!feed.heap) return std::nullopt;
     out.emplace(std::move(copies), feed.heap->buffer);
@@ -427,6 +450,10 @@ void line(f64 frames) {
 bool queued() noexcept { return g_queued.load(std::memory_order_acquire); }
 
 std::optional<std::pair<std::vector<Queued>, Kept>> take_for_send(u64 number) { return drain(number); }
+
+std::optional<std::pair<std::vector<Queued>, Kept>> take_for_send(u64 number, usize most) {
+  return drain(number, std::max<usize>(most, 1));
+}
 
 void send(u64 number) {
   auto drained = drain(number);

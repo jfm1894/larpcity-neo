@@ -453,10 +453,18 @@ void Lower::valu_op(const ir::Inst& inst, std::optional<V> guard) {
     return;
   }
   if (name == "v_rcp_f32" || name == "v_rcp_iflag_f32") {
-    // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+    // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
+    // off by one ULP for some x). Where a rounding to a whole number reads the
+    // reciprocal soon after (rcp_quantized) that ULP can be a whole step: the title
+    // takes `ceil(w * rcp(w / 2))` for a scale of 2, which one ULP high makes 3 (1/984
+    // at a 1968 wide render). There the quotient is corrected to the rounded reciprocal
+    // (rcp_rounded); about 1 in 90 of the title's reciprocals. `v_rcp_iflag_f32` is
+    // left as it is: its common use is the unsigned divide's estimate, which the divide
+    // corrects itself. (Neo patch upstream/0101.)
     const V a = f(0);
     const V one = s_.m.f32_const(std::bit_cast<u32>(1.0f));
-    const V r = s_.m.bin(c, Bin::SDiv, one, a);
+    V r = s_.m.bin(c, Bin::SDiv, one, a);
+    if (name == "v_rcp_f32" && rcp_quantized(inst)) r = rcp_rounded(a, r);
     float_(r);
     return;
   }

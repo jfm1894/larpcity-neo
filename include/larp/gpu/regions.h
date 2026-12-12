@@ -78,6 +78,8 @@ struct RegionsHooks {
   std::array<u64, 3> (*owned_copies)() = nullptr;
 };
 void set_regions_hooks(const RegionsHooks& hooks) noexcept;
+// The table as set last (so one entry can be set and the others kept).
+[[nodiscard]] RegionsHooks regions_hooks() noexcept;
 
 // A 64 KiB page of title memory that shows a physical page: its address and
 // that page as two numbers, the same for one physical page at every address

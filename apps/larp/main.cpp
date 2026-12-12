@@ -15,7 +15,7 @@
 
 #include <windows.h>
 
-#ifdef LARP_RUST_GPU
+#ifdef LARP_GPU_LAYER
 #include "agility.h"
 #endif
 #include "cli.h"
@@ -109,7 +109,7 @@ int wmain(int argc, wchar_t** argv) {
   app::neo::read_switch_file();
   // The graphics mode (graphics_mode.h): `default`, which is unset too, does nothing.
   app::gfxmode::apply_at_start();
-#ifdef LARP_RUST_GPU
+#ifdef LARP_GPU_LAYER
   // Before anything loads Direct3D 12 (agility.h).
   app::choose_agility();
 #endif

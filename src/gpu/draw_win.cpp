@@ -3,9 +3,11 @@
 #include <d3d12.h>
 
 #include "larp/gpu/bufobj.h"
+#include "larp/gpu/bvh.h"
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/draw.h"
 #include "larp/gpu/draw_bind.h"
+#include "larp/gpu/draw_rects.h"
 #include "larp/gpu/resource.h"
 
 namespace larp::gpu::draw {
@@ -100,12 +102,12 @@ std::optional<u64> view_address(u64 handle) {
   const std::optional<descriptor::View> v = descriptor::view(handle);
   if (!v) return std::nullopt;
   if (const auto range = descriptor::host::buffer_range(*v)) return range->first;
-  return descriptor::structure_address(*v);
+  return bvh::structure_view(*v);
 }
 
 std::optional<u64> structure_view(u64 handle) {
   const std::optional<descriptor::View> v = descriptor::view(handle);
-  return v ? descriptor::structure_address(*v) : std::nullopt;
+  return v ? bvh::structure_view(*v) : std::nullopt;
 }
 
 std::optional<std::pair<u64, u32>> texture_size(usize resource) {
@@ -120,6 +122,13 @@ void vertex_buffers(const HostList* list, std::span<const VertexView> views) {
   if (ID3D12GraphicsCommandList* const l = commands(list))
     l->IASetVertexBuffers(0, static_cast<UINT>(views.size()),
                           reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(views.data()));
+}
+
+void vertex_buffer_at(const HostList* list, u32 slot, const VertexView& view) {
+  if (ID3D12GraphicsCommandList* const l = commands(list)) {
+    const D3D12_VERTEX_BUFFER_VIEW v{view.address, view.size, view.stride};
+    l->IASetVertexBuffers(slot, 1, &v);
+  }
 }
 
 void index_buffer(const HostList* list, const IndexView& view) {
@@ -176,6 +185,30 @@ void dispatch_mesh(ID3D12GraphicsCommandList6* l6, u32 x, u32 y, u32 z) {
   if (l6 != nullptr) l6->DispatchMesh(x, y, z);
 }
 
+std::array<u64, 3> texture_desc(ID3D12Resource* texture) {
+  if (texture == nullptr) return {};
+  const D3D12_RESOURCE_DESC d = texture->GetDesc();
+  return {d.Width, d.Height, static_cast<u64>(d.Format)};
+}
+
+void draw_instanced(const HostList* list, u32 count, u32 instances, u32 first, u32 first_instance) {
+  if (ID3D12GraphicsCommandList* const l = commands(list)) l->DrawInstanced(count, instances, first, first_instance);
+}
+
+void draw_indexed_instanced(const HostList* list, u32 count, u32 instances, u32 first, i32 base, u32 first_instance) {
+  if (ID3D12GraphicsCommandList* const l = commands(list))
+    l->DrawIndexedInstanced(count, instances, first, base, first_instance);
+}
+
+void indirect_command(const HostList* list, const HostRef& signature, u32 max, const HostRef& buffer, u64 at,
+                      const HostRef* count, u64 count_offset) {
+  if (ID3D12GraphicsCommandList* const l = commands(list)) {
+    ID3D12Resource* const counts = count != nullptr ? static_cast<ID3D12Resource*>(count->get()) : nullptr;
+    l->ExecuteIndirect(static_cast<ID3D12CommandSignature*>(signature.get()), max,
+                       static_cast<ID3D12Resource*>(buffer.get()), at, counts, count_offset);
+  }
+}
+
 }  // namespace
 
 void install_defaults() noexcept {
@@ -206,6 +239,15 @@ void install_defaults() noexcept {
   h.dispatch = dispatch;
   h.mesh_commands = mesh_commands;
   h.dispatch_mesh = dispatch_mesh;
+  h.texture_desc = texture_desc;
+  h.draw_instanced = draw_instanced;
+  h.draw_indexed_instanced = draw_indexed_instanced;
+  h.vertex_buffer_at = vertex_buffer_at;
+  h.execute_indirect = indirect_command;
+  // State::rectangles (draw_rects.cpp): rectangles are expanded, not dropped.
+  h.rectangles = [](const State& state, const HostList* list, u32 count, u32 first) {
+    return draw::rectangles(state, list, count, first);
+  };
   // State::bind (draw_bind.cpp): prepare_for's draws are bound, not dropped.
   h.bind = [](State& state, const HostList* list, const pipeline::HostPipeline& p, bool compute) {
     return draw::bind(state, list, p, compute);

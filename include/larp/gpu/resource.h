@@ -355,6 +355,13 @@ struct Twin {
   ~Twin();
 };
 
+namespace detail {
+// Tests and refdiffs: the host texture of `texture` (the caller's reference taken) in host layout `layout`,
+// resting in legacy state `rest` where given (a texture of the layer's own).
+[[nodiscard]] std::shared_ptr<HostTexture> texture_for_tests(ID3D12Resource* texture, u32 layout,
+                                                            std::optional<u32> rest);
+}  // namespace detail
+
 // What a title texture has on the host: its host copy and, for a depth
 // texture shaders also write, the colour twin. Empty: no host side.
 struct Made {

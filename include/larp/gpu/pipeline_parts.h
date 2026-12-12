@@ -541,6 +541,27 @@ bool take_run_own() noexcept;
 
 namespace detail {
 [[nodiscard]] Words words(const shader::emit::StaticSampler& s) noexcept;
+// (Neo's upstream/0102) Part of the name of every blob with static samplers (`places`). Bumped when a release
+// must pass over the blobs with static samplers written before it on native Windows NVIDIA (larp 1.2.2 to
+// 1.2.6-rc.1 named them by the places alone), without touching the serialized root signatures or the driver's
+// own shader cache. The old blobs stay on disk under names no longer asked for.
+inline constexpr u32 kGeneration = 1;
+// This run's number (16 bytes, little-endian: the low and the high half).
+using RunNumber = std::array<u64, 2>;
+// A sampler's place, with this run's number for one not in kTitle.
+struct Place {
+  u32 place = 0;
+  std::optional<RunNumber> run;
+};
+// The bytes `places` gives: "sampler places", kGeneration, then each place, followed by this run's number for
+// one not in kTitle. Nothing for no places.
+[[nodiscard]] std::vector<u8> encode(std::span<const Place> places);
+// `places` without the device: looks each sampler up in `made` (the samplers made, by place), appends one not
+// there and calls `unlisted` with it to make it, and gives the bytes of encode. `run` is asked only for a sampler
+// whose place is not its index in kTitle.
+[[nodiscard]] std::vector<u8> places_in(std::vector<Words>& made, std::span<const Words> samplers,
+                                        const std::function<RunNumber()>& run,
+                                        const std::function<void(const Words&)>& unlisted);
 // `prime` whatever the adapter (the tests' devices).
 void prime_ordered(ID3D12Device* device);
 }  // namespace detail
@@ -790,6 +811,16 @@ void wait_until_all_made();
 void render_phases_hooked();
 void configure_graphics_pipeline_residency(bool keep);
 
+// upstream-open/0208 (async pipelines): the frame meter's word each second (host.rs Meter): a second of play
+// (500 draws a frame or more) adds its frames, and three seconds in a row that are not (a menu, a loading screen)
+// set the count back to 0, so a world loaded again gets its first frames' waits again.
+void note_gameplay_frames(u64 frames) noexcept;
+void note_non_gameplay_window() noexcept;
+// Whether the world is loaded: the render phases are built and 120 frames of play were drawn since. Then a
+// non-lasting graphics pipeline not made at its draw is not waited for once (`ready`), and never again with
+// LARP_ASYNC_PIPELINES.
+[[nodiscard]] bool world_loaded() noexcept;
+
 // The pixel shaders of the title's decoration bake (draw.rs), by the first
 // 16 hex digits of their hash.
 inline constexpr std::array<std::string_view, 4> kBakePixelShaders = {"c0a7fe77b1862e10", "0d1575a396dfe513",
@@ -863,6 +894,10 @@ struct BudgetedWait {
 }
 [[nodiscard]] constexpr bool keeps_quad_variant(bool is_quad_variant, bool commit_low) noexcept {
   return kept_under_commit_guard(is_quad_variant, commit_low);
+}
+// A missing draw history must still populate the full cache.
+[[nodiscard]] constexpr bool can_defer_warmup(bool compute, bool quad, bool keep, usize history, bool drawn) noexcept {
+  return !compute && !quad && !keep && history != 0 && !drawn;
 }
 // The host pipeline Pending::make ends with (`M`: null or empty for one that
 // cannot be made), or none if it was passed over for its blob and released.
@@ -1015,6 +1050,85 @@ struct Counts {
 void set_hold_empty_ms(u32 ms) noexcept;
 // Tests: forgets the pipelines shared by key.
 void forget_shared();
+
+// upstream-open/0208: whether `ready`'s default path drops a draw or dispatch instead of waiting for its pipeline:
+// one not lasting, the world loaded, and the first time (dropped_once) or every time with LARP_ASYNC_PIPELINES
+// (`repeat_opt_in`). NB with LARP_ASYNC_PIPELINES unset the first miss is dropped too, as the patched Rust does.
+[[nodiscard]] constexpr bool should_skip_wait_in_play(bool lasting, bool loaded, bool dropped_once,
+                                                      bool repeat_opt_in) noexcept {
+  return !lasting && loaded && (repeat_opt_in || !dropped_once);
+}
+// LARP_ASYNC_PIPELINES: on for 1, true, yes or on (any case, trimmed).
+[[nodiscard]] bool async_pipelines_asked(std::optional<std::string_view> value);
+// Tests: the render phases built or not (wait_until_all_made sets it); the gameplay frame counters forgotten.
+void set_phases_done(bool done) noexcept;
+void forget_world_frames() noexcept;
+
+// make.rs's `ready` over the calls `c` gives: the real ones (pipeline_make_win.cpp) or a test's. `c` has
+// frame(), note_quad(key), note_drawn(key), start(p), wait_budget(), quad_variant_waits(),
+// async_pipelines_opt_in(), waits_for_all(), wait_budgeted(p, frame, budget), wait_for(p, frame), wait(p, frame)
+// and wait_lasting(p, frame); world_loaded() is the module's. With first_ask(key, made) too (Neo common/0001,
+// pipeline_ahead.h) it is told of each first ask of a graphics pipeline.
+template <class C>
+const HostPipeline* ready_with(const std::shared_ptr<Pending>& p, C&& c) {
+  constexpr auto relaxed = std::memory_order_relaxed;
+  const u64 frame = c.frame();
+  u64 not_asked = kNotAsked;
+  if (p->asked.load(relaxed) == kNotAsked && p->asked.compare_exchange_strong(not_asked, frame, relaxed)) {
+    // The next start makes the variant with its pipeline (listed).
+    if (p->base != nullptr) c.note_quad(p->base->key());
+    // The next start keeps it resident once made (drawn_before).
+    if (!p->computes()) {
+      c.note_drawn(p->key());
+      if constexpr (requires { c.first_ask(p->key(), true); }) c.first_ask(p->key(), p->made.get() != nullptr);
+    }
+  }
+  if (p->made.get() == nullptr) {
+    c.start(p);
+    // (In the Rust's order of the arguments: the two switches are read, and said, once.)
+    const bool lasting = p->lasting();
+    const bool dropped_once = p->dropped_once.load(relaxed);
+    const std::optional<std::chrono::milliseconds> budget = c.wait_budget();
+    const bool quad_waits = c.quad_variant_waits();
+    const BudgetedWait how = budgeted_wait(lasting, p->base != nullptr, dropped_once, budget, quad_waits);
+    switch (how.kind) {
+      case BudgetedWait::SkipQuadVariant:
+        // The draw falls back to the already-compiled base pipeline while
+        // workers compile this variant in the background: nothing of the
+        // frame's wait budget is spent.
+        break;
+      case BudgetedWait::Wait:
+        c.wait_budgeted(p, frame, how.budget);
+        // This pipeline has now lost a draw to the budget once; the next ask
+        // waits in full, so an unknown one-time draw can only be lost once.
+        if (p->made.get() == nullptr) p->dropped_once.store(true, relaxed);
+        break;
+      case BudgetedWait::DefaultPath:
+        if (c.waits_for_all()) {
+          // Keep synchronous waits for every compute and skin-bake pipeline
+          // (lasting()) and during initial world load (the phases not built
+          // or < 120 gameplay frames). Once in gameplay, non-lasting graphics
+          // pipelines allow a bounded 1-frame miss (dropped_once, or repeated
+          // async skips when LARP_ASYNC_PIPELINES=1) so background workers
+          // compile them without multi-second driving stalls.
+          const bool l = p->lasting();
+          const bool loaded = world_loaded();
+          const bool dropped = p->dropped_once.load(relaxed);
+          const bool async_ok = should_skip_wait_in_play(l, loaded, dropped, c.async_pipelines_opt_in());
+          if (async_ok)
+            p->dropped_once.store(true, relaxed);
+          else
+            c.wait_for(p, frame);
+        } else {
+          c.wait(p, frame);
+          if (p->made.get() == nullptr && p->lasting() && p->asked.load(relaxed) == frame) c.wait_lasting(p, frame);
+        }
+        break;
+    }
+  }
+  const auto* host = p->made.get();
+  return host != nullptr ? host->get() : nullptr;
+}
 }  // namespace detail
 
 }  // namespace make

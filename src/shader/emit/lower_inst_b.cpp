@@ -25,6 +25,59 @@ namespace {
 
 }  // namespace
 
+// Count scalar dwords, including repeated loads at the same offset. The map
+// order breaks ties deterministically. A fixed read outside a single CBV
+// disqualifies the place, even if its other reads would fit.
+void Lower::rank_table_cbvs(u32 limit) {
+  using Place = std::pair<u8, u32>;
+  std::map<Place, u32> reads;
+  std::set<Place> outside;
+  for (const auto& [key, source] : descriptors_) {
+    if (key.second || source->kind != resource::Source::Loaded ||
+        std::ranges::find(x_.res.waterfall.loads, source->load) != x_.res.waterfall.loads.end()) continue;
+    const auto [block, index] = key.first;
+    const auto& inst = x_.p.blocks[block].insts[index];
+    const auto* fields = std::get_if<gfx10::fields::Smem>(&inst.fields);
+    if (!fields || !inst.name().starts_with("s_buffer_load_dword")) continue;
+    // A computed view can require 64 KiB of padding and a barrier per
+    // binding. Prefer fixed rows and leave computed reads on the SRV.
+    if (x_.options.fixed_cbv && !null_scalar(fields->soffset)) continue;
+    const auto place = table_place(*source);
+    if (!place) continue;
+    const auto* used = used_kind(*source);
+    if (used && used->kind != ResourceType::Cbv) continue;
+    const u32 count = load_count(inst.name().substr(19)).value_or(0);
+    if (null_scalar(fields->soffset) && static_cast<u32>(fields->offset) > resource::kTableCbvBytes - 4 * count)
+      outside.insert(*place);
+    if (count) reads[*place] += count;
+  }
+  for (const auto& [place, count] : reads)
+    if (!outside.contains(place)) ranked_cbvs_.push_back(place);
+  std::stable_sort(ranked_cbvs_.begin(), ranked_cbvs_.end(),
+                   [&](Place a, Place b) { return reads.at(a) > reads.at(b); });
+  if (ranked_cbvs_.size() > limit) ranked_cbvs_.resize(limit);
+}
+
+// Number only views actually emitted, in first-use order. Table descriptors
+// selected by a lane must still go through the heap.
+std::optional<std::pair<V, V>> Lower::table_cbv(const resource::Source& src, std::optional<u32> end) {
+  if (x_.options.fixed_cbv && !end) return std::nullopt;
+  if (ranked_cbvs_.empty() || src.kind != resource::Source::Loaded ||
+      std::ranges::find(x_.res.waterfall.loads, src.load) != x_.res.waterfall.loads.end()) return std::nullopt;
+  const auto place = table_place(src);
+  if (!place || std::ranges::find(ranked_cbvs_, *place) == ranked_cbvs_.end()) return std::nullopt;
+  u8 k = 0;
+  while (k < table_cbvs_.size() &&
+         (table_cbvs_[k].slot != place->first || table_cbvs_[k].dword != place->second)) ++k;
+  if (k == table_cbvs_.size()) table_cbvs_.push_back({place->first, place->second});
+  auto& view = table_cbvs_[k];
+  if (end) view.end = std::max(view.end, *end);
+  else ++view.computed;
+  note_constants(src, end);
+  const V bias = host_word(static_cast<RootType>(resource::kUserTableBias + k), view.slot, view.dword);
+  return std::pair{s_.root_cbv_handle(k, true), bias};
+}
+
 void Lower::smem(const ir::Inst& inst, resource::Site site) {
   const auto* fields = std::get_if<gfx10::fields::Smem>(&inst.fields);
   if (fields == nullptr) panic("unreachable");
@@ -88,6 +141,30 @@ void Lower::smem(const ir::Inst& inst, resource::Site site) {
   // The host's table of strides by heap slot tells a buffer view
   // (not 0) from anything else, which is still read as a constant
   // buffer; only the load that fits the slot runs.
+  // The largest heap bias is kConstantsReach. Ordinary raw views
+  // begin at most 15 bytes early. A fixed aligned span below this
+  // ceiling never wraps or reaches the per-load address clamp.
+  // Dynamic and negative offsets still need independent checks.
+  constexpr u32 room = static_cast<u32>(0x7fff'ffc0u - shader::kConstantsReach);
+  const bool wide = x_.options.wide_smem && !extra && null_scalar(soffset) &&
+                    (static_cast<u32>(offset) & 3u) == 0 &&
+                    static_cast<u32>(offset) <= room - 4 * (count - 1);
+  const auto read_words = [&](V h, const auto& put) {
+    const std::optional<V> shift = view_shift(src);
+    const usize b = cur_;
+    for (u32 k = 0; k < count;) {
+      const u32 n = wide ? std::min(4u, count - k) : 1u;
+      const V off = s_.m.i32_const(4 * k);
+      V a = s_.m.bin(b, Bin::Add, addr, off);
+      if (shift) a = wide ? s_.m.bin(b, Bin::Add, a, *shift) : shifted(a, *shift);
+      const V mask = s_.m.i8_const(static_cast<u8>((1u << n) - 1u));
+      const V u = s_.m.undef(s_.t.i32);
+      const V al = s_.m.i32_const(4);
+      const V r = s_.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_.t.res_ret, 139, {h, a, u, mask, al});
+      for (u32 j = 0; j < n; ++j) put(k + j, as_int(s_.m.extract(b, r, j)));
+      k += n;
+    }
+  };
   std::optional<V> picked;
   if (kind == nullptr) picked = slot_stride(src);
   if (picked) {
@@ -96,22 +173,8 @@ void Lower::smem(const ir::Inst& inst, resource::Site site) {
     const V is_buffer = s_.m.cmp(cur_, pred::kNe, stride, zero);
     auto at = begin_guarded(is_buffer);
     V h = handle(site, src, false, {11, 0});
-    // The bytes the host's raw view begins early by (`view_shift`).
-    const std::optional<V> shift = view_shift(src);
     std::vector<std::pair<V, V>> raw;
-    for (u32 k = 0; k < count; ++k) {
-      const usize b = cur_;
-      const V off = s_.m.i32_const(4 * k);
-      V a = s_.m.bin(b, Bin::Add, addr, off);
-      if (shift) a = shifted(a, *shift);
-      const V mask = s_.m.i8_const(1);
-      const V u = s_.m.undef(s_.t.i32);
-      const V al = s_.m.i32_const(4);
-      const V r = s_.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_.t.res_ret, 139, {h, a, u, mask, al});
-      V x = s_.m.extract(b, r, 0);
-      x = as_int(x);
-      raw.emplace_back(x, zero);
-    }
+    read_words(h, [&](u32, V x) { raw.emplace_back(x, zero); });
     const std::vector<V> raw_out = end_guarded(at, raw);
     const V other = s_.m.cmp(cur_, pred::kEq, stride, zero);
     at = begin_guarded(other);
@@ -133,20 +196,9 @@ void Lower::smem(const ir::Inst& inst, resource::Site site) {
   }
   if (kind != nullptr && kind->kind == ResourceType::Srv) {
     const V h = handle(site, src, false, {11, 0});
-    // The bytes the host's raw view begins early by (`view_shift`).
-    const std::optional<V> shift = view_shift(src);
-    for (u32 k = 0; k < count; ++k) {
-      const V off = s_.m.i32_const(4 * k);
-      V a = s_.m.bin(c, Bin::Add, addr, off);
-      if (shift) a = shifted(a, *shift);
-      const V mask = s_.m.i8_const(1);
-      const V u = s_.m.undef(s_.t.i32);
-      const V al = s_.m.i32_const(4);
-      const V r = s_.op(c, "rawBufferLoad.f32", Attr::ReadOnly, s_.t.res_ret, 139, {h, a, u, mask, al});
-      V x = s_.m.extract(c, r, 0);
-      x = as_int(x);
+    read_words(h, [&](u32 k, V x) {
       write(inst, ir::Reg::s(static_cast<u8>(code + static_cast<u8>(k))), x, std::nullopt);
-    }
+    });
     return;
   }
   std::optional<u32> constant;
@@ -155,16 +207,15 @@ void Lower::smem(const ir::Inst& inst, resource::Site site) {
   }
   // A table's constant view: its bytes where they lie
   // (`table_constants`).
-  if (const std::optional<std::pair<V, V>> tc = table_constants(src)) {
+  std::optional<u32> end;
+  if (constant) {
+    const u32 sum = *constant + 4 * count;
+    end = sum < *constant ? 0xFFFF'FFFFu : sum;
+  }
+  const auto cbv = table_cbv(src, end);
+  if (const auto tc = cbv ? cbv : table_constants(src)) {
     const auto [h, at] = *tc;
-    std::optional<u32> end;
-    if (constant) {
-      // `base.saturating_add(4 * count)`, both u32.
-      const u32 add = 4 * count;
-      const u32 sum = *constant + add;
-      end = sum < *constant ? 0xFFFF'FFFFu : sum;
-    }
-    note_constants(src, end);
+    if (!cbv) note_constants(src, end);
     std::map<u32, V> rows;
     for (u32 k = 0; k < count; ++k) {
       V x{};
@@ -174,15 +225,20 @@ void Lower::smem(const ir::Inst& inst, resource::Site site) {
         if (const auto it = rows.find(byte >> 4); it != rows.end()) {
           row = it->second;
         } else {
-          row = constants_row(h, at, byte >> 4);
+          if (cbv) {
+            const V ri = s_.m.bin(c, Bin::Add, at, s_.m.i32_const(byte >> 4));
+            row = s_.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, s_.t.cbuf_ret, 59, {h, ri});
+          } else {
+            row = constants_row(h, at, byte >> 4);
+          }
           rows[byte >> 4] = row;
         }
         x = s_.m.extract(c, row, (byte >> 2) & 3);
-        x = as_int(x);
+        if (!cbv) x = as_int(x);
       } else {
         const V off = s_.m.i32_const(4 * k);
         const V a = s_.m.bin(c, Bin::Add, addr, off);
-        x = constants_dword(h, at, a);
+        x = cbv ? cbuffer_dword(h, a, at) : constants_dword(h, at, a);
       }
       write(inst, ir::Reg::s(static_cast<u8>(code + static_cast<u8>(k))), x, std::nullopt);
     }
@@ -555,10 +611,18 @@ void Lower::code_smem(const ir::Inst& inst, const resource::Address& a) {
 }
 
 // The dword at a computed byte address of a constant buffer.
-V Lower::cbuffer_dword(V h, V a) {
+V Lower::cbuffer_dword(V h, V a, std::optional<V> bias) {
   const usize c = cur_;
   const V four = s_.m.i32_const(4);
-  const V ri = s_.m.bin(c, Bin::LShr, a, four);
+  V ri = s_.m.bin(c, Bin::LShr, a, four);
+  std::optional<V> inside;
+  if (bias) {
+    // Root descriptors have no hardware bounds. Even a speculated load
+    // must use a valid row. Short views are zero-extended at bind time.
+    ri = s_.m.bin(c, Bin::Add, ri, *bias);
+    inside = s_.m.cmp(c, pred::kIult, ri, s_.m.i32_const(resource::kTableCbvBytes / 16));
+    ri = s_.m.select(c, *inside, ri, s_.m.i32_const(0));
+  }
   const V r = s_.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, s_.t.cbuf_ret, 59, {h, ri});
   const V two = s_.m.i32_const(2);
   const V three = s_.m.i32_const(3);
@@ -571,7 +635,7 @@ V Lower::cbuffer_dword(V h, V a) {
     const V is = s_.m.cmp(c, pred::kEq, comp, jc);
     x = s_.m.select(c, is, e, x);
   }
-  return x;
+  return inside ? s_.m.select(c, *inside, x, s_.m.i32_const(0)) : x;
 }
 
 // `channels` channels of the element at byte `off` of raw buffer `h`,

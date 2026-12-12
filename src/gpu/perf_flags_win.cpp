@@ -16,12 +16,11 @@ std::atomic<u8> g_forced[static_cast<usize>(Flag::Count)];
 bool blank(char c) noexcept { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
 // The environment's answer for `var`, said in the log.
-bool read(const char* var, const char* label) {
+bool read(const char* var, const char* label, bool default_on = true) {
   char value[64];
   const DWORD n = GetEnvironmentVariableA(var, value, sizeof value);
-  // Not set (or set to nothing, which leaves it on too); a value too long
-  // for the buffer is neither of the two that turn it off.
-  const bool on = n == 0 || n >= sizeof value || flag_on(std::string_view(value, n));
+  const auto setting = n > 0 && n < sizeof value ? std::optional{std::string_view(value, n)} : std::nullopt;
+  const bool on = default_on ? flag_on(setting) : opted_in(setting);
   const std::string text = std::string("perf: ") + label + " (" + var + ")";
   log_text(Level::Info, "larp_gpu::perf_flags", text + (on ? " on=true" : " on=false"));
   return on;
@@ -43,6 +42,23 @@ bool flag_on(std::optional<std::string_view> value) noexcept {
   if (v.size() != 3) return true;
   const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
   return !(lower(v[0]) == 'o' && lower(v[1]) == 'f' && lower(v[2]) == 'f');
+}
+
+bool opted_in(std::optional<std::string_view> value) noexcept {
+  auto v = value.value_or("");
+  while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+  while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+  return v == "1" || (v.size() == 2 && (v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N'));
+}
+
+bool opt_early_copy_signal() {
+  static const bool on = read("LARP_OPT_EARLY_COPY_SIGNAL", "signal copies before upload cleanup", false);
+  return answer(Flag::OptEarlyCopySignal, on);
+}
+
+bool opt_feed_cursor() {
+  static const bool on = read("LARP_OPT_FEED_CURSOR", "amortize partial heap drains", false);
+  return answer(Flag::OptFeedCursor, on);
 }
 
 bool fast_heap_tables() {
@@ -73,6 +89,11 @@ bool opt_release_held() {
 bool opt_skip_untouched_lists() {
   static const bool on = read("LARP_OPT_SKIP_UNTOUCHED_LISTS", "skip submitting untouched title command lists");
   return answer(Flag::OptSkipUntouchedLists, on);
+}
+
+bool opt_copy_feeder() {
+  static const bool on = read("LARP_OPT_COPY_FEEDER", "fed heap copies sent between submissions");
+  return answer(Flag::OptCopyFeeder, on);
 }
 
 namespace detail {

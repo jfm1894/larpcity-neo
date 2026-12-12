@@ -163,6 +163,11 @@ class Canvas {
 [[nodiscard]] std::vector<std::string> focus_order(const View& view);
 [[nodiscard]] const Item* find_item(const View& view, std::string_view id) noexcept;
 
+// The key a key-down message gives the view: a plain key as it is; with Alt (WM_SYSKEYDOWN) only Alt+Down,
+// which opens a list as F4 does. Every other Alt key is none: it stays Windows' own (Alt+F4 closes the window,
+// Alt+Space opens its menu). A key the view does not take goes to Windows as it came, never as the F4 it
+// stood for: Alt+Down with no list in focus did nothing, and must not become Alt+F4.
+[[nodiscard]] std::optional<unsigned> view_key(bool alt, unsigned key) noexcept;
 // A key (a virtual-key code) and what it does. `handled` says whether the key was the view's.
 [[nodiscard]] std::optional<Action> on_key(const View& view, Input& input, unsigned key, bool shift, bool ctrl,
                                            bool* handled);

@@ -4,6 +4,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -165,6 +169,137 @@ TEST(launcher_copy_from_a_regular_folder) {
   refused.error = "no";
   refused.game_dir = true;
   CHECK(!run_copy(refused, old, here, [](std::string) {}).has_value());
+}
+
+TEST(launcher_finds_the_folder_meant_a_level_off) {
+  const test::Folder folder("find");
+  const Path top = folder.path() / L"Games \u00E9";
+  test::put(top / L"Library" / L"The Game" / L"Content" / L"title_program.exe", "");
+  test::put(top / L"Library" / L"The Game" / L"Content" / L"data" / L"x.bin", "");
+  test::put(top / L"Library" / L"Another" / L"readme.txt", "");
+  const Path game = top / L"Library" / L"The Game" / L"Content";
+  CHECK(find_folder_with(game, L"title_program.exe") == game);
+  CHECK(find_folder_with(game / L"data", L"title_program.exe") == game);  // a folder inside it
+  CHECK(find_folder_with(game.parent_path(), L"title_program.exe") == game);  // the one above it
+  CHECK(!find_folder_with(top / L"Library", L"title_program.exe").has_value());  // two above: not by default
+  CHECK(find_folder_with(top / L"Library", L"title_program.exe", 2) == game);
+  CHECK(!find_folder_with(top / L"Library" / L"The Game", L"title_program.exe", 1, game).has_value());
+  CHECK(!find_folder_with(top / L"Library" / L"Another", L"title_program.exe", 2).has_value());
+  CHECK(!find_folder_with(folder.path() / L"not there", L"title_program.exe", 2).has_value());
+  CHECK(same_folder(game, game / L"data" / L"..") && !same_folder(game, game.parent_path()));
+}
+
+TEST(launcher_game_folder_chosen_is_kept_and_read_back) {
+  const test::Folder folder("gamedir");
+  const Path root = folder.path() / L"LarpNeo";
+  make_package(root);
+  const Path game = root.parent_path() / L"the game \u00E9";
+  test::put(game / L"sub folder" / L"deeper" / L"file.bin", "");
+  DeleteFileW((root / L"game-dir.txt").c_str());
+  App app(root, {});
+  app.load();
+  CHECK(!app.s.game_dir && !app.plan().has_value());
+  // The Play page asks for it first: the button is there, before the system check.
+  REQUIRE(ui::find_item(app.view(), "play:folder") != nullptr);
+
+  // A folder that is not the game's (nothing at it, above it or in it): refused, nothing written.
+  test::put(folder.path() / L"elsewhere" / L"a" / L"b.txt", "");
+  CHECK(!app.use_game_folder(folder.path() / L"elsewhere").has_value());
+  CHECK(app.s.folder_failed && !app.s.folder_said.empty() && !is_file(root / L"game-dir.txt"));
+  CHECK(!app.plan().has_value());
+
+  // A folder inside the game's, as a picker left one level too deep gives it: the game's folder is kept.
+  const Result<Path> kept = app.use_game_folder(game / L"sub folder" / L"deeper");
+  REQUIRE(kept.has_value());
+  CHECK(*kept == game && !app.s.folder_failed);
+  // As configure.cmd writes it (the parity test has launch.ps1 read the same form), and Play takes it.
+  CHECK(test::get(root / L"game-dir.txt") == "\xEF\xBB\xBF" + utf8(game) + "\r\n");
+  CHECK(app.s.game_dir == game && app.s.have_title);
+  const Result<LaunchPlan> plan = app.plan();
+  REQUIRE(plan.has_value());
+  CHECK(std::find(plan->args.begin(), plan->args.end(), (game / L"title_program.exe").native()) != plan->args.end());
+  // A later start of the launcher reads it back.
+  App next(root, {});
+  next.load();
+  CHECK(next.s.game_dir == game && next.plan().has_value());
+
+  // The folder above the game's: the game's is found in it. A refused pick leaves the kept folder as it was.
+  CHECK(app.use_game_folder(game.parent_path()) == game);
+  CHECK(!app.use_game_folder(folder.path() / L"elsewhere").has_value());
+  CHECK(test::get(root / L"game-dir.txt") == "\xEF\xBB\xBF" + utf8(game) + "\r\n");
+  app.load();
+  CHECK(app.plan().has_value());
+}
+
+TEST(launcher_copy_takes_the_larp_folder_meant_and_replaces_data_only_when_asked) {
+  const test::Folder folder("copy-meant");
+  const Path old = folder.path() / L"Regular Larp";
+  const Path here = folder.path() / L"Larp Neo";  // sorts first beside it: passed over
+  test::put(old / L"bin" / L"larp.exe", "program");
+  test::put(old / L"data" / L"7952987A" / L"settings.ini", "theirs");
+  test::put(old / L"data" / L"7952987A" / L"saves" / L"slot.sav", "their save");
+  make_package(here);
+  test::put(here / L"data" / L"7952987A" / L"settings.ini", "neo's own");
+
+  // The folder meant, from its saves, from the folder above it; this folder and no Larp folder are refused.
+  CHECK(copy_source_of(old / L"data" / L"7952987A" / L"saves", here) == old);
+  CHECK(copy_source_of(old, here) == old);
+  CHECK(copy_source_of(folder.path(), here) == old);
+  CHECK(plan_copy(copy_facts(copy_source_of(here / L"data", here), here), false, true).error.find("this folder") !=
+        std::string::npos);
+  test::put(folder.path() / L"empty" / L"note.txt", "");
+  const Path nothing = copy_source_of(folder.path() / L"empty", here);
+  CHECK(nothing == folder.path() / L"empty" && !plan_copy(copy_facts(nothing, here), false, true).error.empty());
+
+  // This folder has data: not copied unless asked; asked, its own is renamed first and nothing is lost.
+  const CopyFacts facts = copy_facts(old, here);
+  CHECK(facts.has_program && facts.has_data && !facts.here_data_empty);
+  CHECK(!plan_copy(facts, false, true).data);
+  const CopyPlan plan = plan_copy(facts, false, true, true);
+  REQUIRE(plan.error.empty() && plan.data_replaces);
+  std::vector<std::string> said;
+  CHECK(run_copy(plan, old, here, [&](std::string line) { said.push_back(std::move(line)); }).has_value());
+  CHECK(test::get(here / L"data" / L"7952987A" / L"settings.ini") == "theirs");
+  CHECK(test::get(here / L"data" / L"7952987A" / L"saves" / L"slot.sav") == "their save");
+  CHECK(test::get(here / L"data-before-copy" / L"7952987A" / L"settings.ini") == "neo's own");
+  CHECK(test::get(old / L"data" / L"7952987A" / L"settings.ini") == "theirs");
+  // Again: the first kept copy stays, the second has a name of its own.
+  CHECK(kept_data_folder(here) == here / L"data-before-copy-2");
+  CHECK(run_copy(plan, old, here, [](std::string) {}).has_value());
+  CHECK(is_folder(here / L"data-before-copy-2" / L"7952987A") && is_folder(here / L"data-before-copy" / L"7952987A"));
+
+  // Through the page: a pick of the saves folder opens the sheet for the Larp folder, the choice re-plans.
+  std::mutex m;
+  std::condition_variable cv;
+  std::function<void(App&)> back;
+  App app(here, [&](std::function<void(App&)> call) {
+    const std::lock_guard<std::mutex> hold(m);
+    back = std::move(call);
+    cv.notify_one();
+  });
+  app.load();
+  app.use_copy_source(old / L"data" / L"7952987A");
+  {
+    std::unique_lock<std::mutex> hold(m);
+    cv.wait_for(hold, std::chrono::seconds(20), [&] { return static_cast<bool>(back); });
+  }
+  REQUIRE(static_cast<bool>(back));
+  back(app);
+  CHECK(app.s.sheet == SheetKind::Copy && app.s.copy_from == old && !app.s.copy_plan.data);
+  REQUIRE(ui::find_item(app.view(), "copy:data") != nullptr);
+  app.act({"copy:data", 1});
+  CHECK(app.s.copy_replace_data && app.s.copy_plan.data_replaces);
+  app.act({"copy:data", 0});
+  CHECK(!app.s.copy_plan.data);
+}
+
+TEST(launcher_alt_keys_other_than_alt_down_stay_windows_own) {
+  constexpr auto down = static_cast<unsigned>(VK_DOWN);
+  constexpr auto f4 = static_cast<unsigned>(VK_F4);
+  CHECK(ui::view_key(false, down) == std::optional<unsigned>(down));
+  CHECK(ui::view_key(false, f4) == std::optional<unsigned>(f4));
+  CHECK(ui::view_key(true, down) == std::optional<unsigned>(f4));
+  CHECK(!ui::view_key(true, VK_F4).has_value() && !ui::view_key(true, VK_SPACE).has_value());
 }
 
 TEST(launcher_starts_the_program_with_the_plans_arguments_environment_and_folder) {

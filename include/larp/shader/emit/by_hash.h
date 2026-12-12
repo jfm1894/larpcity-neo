@@ -29,6 +29,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "larp/core/hash.h"
 #include "larp/shader/dxbc.h"
@@ -36,6 +37,8 @@
 #include "larp/shader/native.h"
 
 namespace larp::shader::emit {
+
+struct TranslationOptions;
 
 // A short list held in place (the Rust's `&'static [T]` in a table entry).
 template <class T, usize N>
@@ -262,11 +265,21 @@ struct NamedList {
 // rules_for of a program no table names.
 inline constexpr std::array<u8, 32> kNoRules{};
 
-// The rules by hash that apply to the program in `container`, as one digest
-// of their values (not of their source text): what each lookup above gives
-// for it and the sites entry (sites::feed), each in a canonical encoding
-// behind a tag of its own; kNoRules when none applies. The shader cache keys
-// each translation on it.
+// The rules by hash and the optional subsystems that apply to the program in
+// `container`, as one digest: the values of the rules (tags 1-7: what each
+// lookup above gives for it and the sites entry, sites::feed, each in a
+// canonical encoding behind a tag of its own, so that a comment or the order
+// of a table's entries changes nothing) and, for each optional subsystem the
+// program uses, the BLAKE3 of the RUST source text of that subsystem (tags
+// 11-17, Neo patches upstream/0107 and 0108; ScopedDigests): the sites
+// (rayquery.rs and sites/plan.rs), the ALIKE list (alike.rs), a wave64
+// compute program of more than 32 threads on a 32-lane host (own_bits.rs), a
+// LanePairs program on such a host (bitcode/pairs.rs), and by the program's
+// code (gfx10::scan_features; all three when there is no program): BVH
+// instructions (intersect.rs), v_perm_b32/v_movrel* (lower/perm.rs), a
+// backward branch or a site (counted.rs). kNoRules when none applies. The
+// shader cache keys each translation on it; the Rust's texts, not this
+// port's, so a C++ and a Rust build key a translation alike.
 [[nodiscard]] std::array<u8, 32> rules_for(std::span<const u8> container);
 
 // The encoding rules_for digests: every number as 8 bytes little-endian, a
@@ -284,16 +297,44 @@ class Feed {
     usize_(items.size());
     for (const T& item : items) each(*this, item);
   }
+  // A byte string, its length first.
+  void bytes(std::span<const u8> v) noexcept {
+    usize_(v.size());
+    hasher_.update(v);
+  }
   [[nodiscard]] std::array<u8, 32> finish() const noexcept { return hasher_.finish256(); }
 
  private:
   Blake3 hasher_;
 };
 
+// The BLAKE3 of each scoped Rust source text (larp-shader lib.rs SCOPED_*),
+// in this order (by_hash.rs rules_digest_with_scoped's). Made at build time
+// from the patched release's files (third_party/larp-scoped,
+// tools/scoped_digests.cpp).
+enum Scoped : u8 {
+  kScopedRayquery, kScopedSitesPlan, kScopedAlike, kScopedOwnBits, kScopedPairs, kScopedIntersect, kScopedPerm,
+  kScopedCounted, kScopedCount
+};
+using ScopedDigests = std::array<std::array<u8, 32>, kScopedCount>;
+[[nodiscard]] const ScopedDigests& scoped_digests() noexcept;
+
+// Whether own_bits.rs applies to `program` (tag 13): a wave64 compute program
+// of more than 32 threads on a host of 32-lane waves.
+[[nodiscard]] bool tag13_gate(const NativeProgram& program, bool host_wave32) noexcept;
+
 namespace detail {
 // rules_for with its keys given: the program translate builds from (if the
-// container has one), the DXIL part's key and the container's hash.
+// container has one), the DXIL part's key and the container's hash; on this
+// host (host_uses_wave32), with scoped_digests().
 [[nodiscard]] std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u64> key, u64 hash);
+// rules_for_keyed with the host and the scoped digests given (by_hash.rs
+// rules_digest_with_scoped); `tags`, when given, gets each tag in the order
+// written (7 for the sites entry, before its 11).
+[[nodiscard]] std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64> key, u64 hash,
+                                              bool host_wave32, const ScopedDigests& scoped,
+                                              std::vector<u64>* tags = nullptr,
+                                              const TranslationOptions* options = nullptr);
 }  // namespace detail
 
 }  // namespace by_hash

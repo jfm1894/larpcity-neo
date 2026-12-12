@@ -551,6 +551,19 @@ TEST(launcher_copy_plan_is_the_scripts_selection) {
   CHECK(plan_copy(tight, true, false).error.empty());
   tight.here_free_bytes = u64{14} << 30;
   CHECK(plan_copy(tight, true, true).error.empty());
+  // This folder's data replaced only when the player asks (its own is renamed first); asked with a fresh
+  // folder, it is the plain copy.
+  plan = plan_copy(own, false, true, true);
+  CHECK(plan.data && plan.data_replaces && !plan.controls && plan.error.empty());
+  CHECK(std::find_if(plan.lines.begin(), plan.lines.end(), [](const std::string& line) {
+          return line.find("data-before-copy") != std::string::npos;
+        }) != plan.lines.end());
+  plan = plan_copy(all, false, true, true);
+  CHECK(plan.data && !plan.data_replaces);
+  CopyFacts no_data = own;
+  no_data.has_data = false;
+  CHECK(!plan_copy(no_data, false, true, true).data);
+  CHECK(!plan_copy(none, false, true, true).data);
 }
 
 TEST(launcher_copy_reads_the_builds_cache_flag) {

@@ -22,11 +22,15 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "larp/core/hash.h"
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
+#include "larp/core/switch.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/neo.h"
+#include "larp/gpu/pipeline_ahead.h"
 #include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/pipeline_state.h"
 #include "larp/gpu/shader_cache.h"
@@ -140,6 +144,7 @@ State& state() {
 // Graphics pipelines kept for draws, including those retained at warmup,
 // compute pipelines (all kept), and the graphics pipelines released as soon
 // as made because nothing had asked.
+std::atomic<u64> g_profile_deferred{0};
 std::atomic<u64> g_kept_for_draws{0}, g_kept_compute{0}, g_released{0};
 // Pipelines made and kept because the title created them during its world's
 // load, and creations the world's load has marked.
@@ -151,6 +156,11 @@ std::atomic<u8> g_keep_graphics{0};
 std::atomic<bool> g_drawn_commit_low{false}, g_drawn_commit_warned{false};
 // The detour of the title's render-phase build is placed; the phases are built.
 std::atomic<bool> g_phases_hooked{false}, g_phases_done{false};
+// upstream-open/0208: frames of play (500 draws a frame or more) in the current world, and seconds in a row
+// that were not play (note_gameplay_frames).
+std::atomic<u64> g_gameplay_frames{0}, g_non_gameplay_windows{0};
+// LARP_ASYNC_PIPELINES read once: 0 not yet, 1 off, 2 on.
+std::atomic<u8> g_async_pipelines{0};
 // When (now_ms) the menu's hold ended; 0 while it has not.
 std::atomic<u64> g_hold_ended_ms{0};
 // Quad mask variants queued with their pipeline's creation (LARP_QUAD_PREWARM).
@@ -272,7 +282,7 @@ void refresh_drawn_commit_guard() {
              log_arg("floor_mib", kDrawnLowCommitHeadroomBytes >> 20));
 }
 
-bool drawn_before(const std::string& key) {
+const std::unordered_set<std::string>& drawn_keys() {
   static const std::unordered_set<std::string>& drawn = *new std::unordered_set<std::string>([] {
     refresh_drawn_commit_guard();
     auto keys = created::drawn();
@@ -282,11 +292,11 @@ bool drawn_before(const std::string& key) {
              log_arg("count", keys.size()));
     return keys;
   }());
-  return drawn.contains(key);
+  return drawn;
 }
 
 bool keep_drawn_pipeline(const std::string& key) {
-  return keep_drawn_pipelines_enabled() && !g_drawn_commit_low.load(kRelaxed) && drawn_before(key);
+  return keep_drawn_pipelines_enabled() && !g_drawn_commit_low.load(kRelaxed) && drawn_keys().contains(key);
 }
 
 // Forgets what this thread's last description left for the warm manifest,
@@ -336,6 +346,8 @@ bool keep_world_load() {
 // The menu's hold ended: opens the world-load window (in_world_load). The
 // clock is read only with LARP_KEEP_WORLD_LOAD=1.
 void note_hold_ended() {
+  // Neo common/0001: the threads that make pipelines ahead start now (LARP_NEO_PIPELINES_AHEAD).
+  ahead::hold_ended();
   if (keep_world_load()) g_hold_ended_ms.store(std::max<u64>(now_ms(), 1), kRelaxed);
 }
 
@@ -394,6 +406,16 @@ std::optional<milliseconds> pipeline_wait_budget() {
 bool raise_in_hold() {
   static const bool raise = detail::parse_raise_in_hold(view(env("LARP_PIPELINE_HOLD_PRIORITY")));
   return raise;
+}
+
+// upstream-open/0208: LARP_ASYNC_PIPELINES=1 lets a non-lasting graphics pipeline's draws be dropped every
+// time in play until it is made, not only the first time (ready). Read once.
+bool async_pipelines_opt_in() {
+  if (const u8 v = g_async_pipelines.load(kRelaxed); v != 0) return v == 2;
+  const bool on = detail::async_pipelines_asked(view(env("LARP_ASYNC_PIPELINES")));
+  u8 unread = 0;
+  g_async_pipelines.compare_exchange_strong(unread, on ? u8{2} : u8{1}, kRelaxed);
+  return g_async_pipelines.load(kRelaxed) == 2;
 }
 
 // Worker `i`'s id in Pending::maker: its index plus one.
@@ -657,7 +679,8 @@ void wait_for(const std::shared_ptr<Pending>& p, u64 frame) {
     }
   }
   const auto started = Clock::now();
-  const bool here = claim(*p);
+  // Neo common/0001: in play, an idle worker makes it while this thread waits (LARP_NEO_PIPELINE_MISS_WORKER).
+  const bool here = !ahead::miss_to_worker(*p) && claim(*p);
   if (here) {
     const Noted noted(Doing::PipelineMake, frame);
     make_here(*p);
@@ -1043,6 +1066,8 @@ void progress() {
             Clock::now() - *empty_since >= milliseconds(g_hold_empty_ms.load(kRelaxed))) {
           note_hold_ended();
           g_hold.store(false, kRelaxed);
+          if (const auto n = g_profile_deferred.load(kRelaxed); n != 0)
+            LARP_LOG(Info, "gpu", "profile warmup: deferred unused graphics pipelines", log_arg("count", n));
           const auto [hits, misses] = shader_cache::counts();
           const auto translating = translation_ns();
           // The `_s` times are thread-seconds summed over every thread since
@@ -1146,7 +1171,263 @@ void listed() {
   progress();
 }
 
+// `ready`'s calls (detail::ready_with): this module's own.
+struct ReadyCalls {
+  u64 frame() const { return frame::current(); }
+  void note_quad(const std::string& key) const { created::note_quad(key); }
+  void note_drawn(const std::string& key) const { created::note_drawn(key); }
+  void first_ask(const std::string& key, bool made) const { ahead::first_ask(key, made); }
+  void start(const std::shared_ptr<Pending>& p) const { make::start(p, kRequested); }
+  std::optional<milliseconds> wait_budget() const { return pipeline_wait_budget(); }
+  bool quad_variant_waits() const { return make::quad_variant_waits(); }
+  bool async_pipelines_opt_in() const { return make::async_pipelines_opt_in(); }
+  bool waits_for_all() const { return make::waits_for_all(); }
+  void wait_budgeted(const std::shared_ptr<Pending>& p, u64 frame, milliseconds budget) const {
+    make::wait_budgeted(*p, frame, budget);
+  }
+  void wait_for(const std::shared_ptr<Pending>& p, u64 frame) const { make::wait_for(p, frame); }
+  void wait(const std::shared_ptr<Pending>& p, u64 frame) const { make::wait(*p, frame); }
+  void wait_lasting(const std::shared_ptr<Pending>& p, u64 frame) const { make::wait_lasting(p, frame); }
+};
+
 }  // namespace
+
+// ---- LarpCity Neo common/0001: pipeline/make/ahead.rs (gpu/pipeline_ahead.h). The module's state and threads;
+// what decides is pipeline_ahead.h's detail.
+namespace ahead {
+namespace {
+
+constexpr std::string_view kModule = "larp_gpu::pipeline::make::ahead";
+
+void say(Level level, std::string_view text) { neo::say(level, kModule, text); }
+
+neo::Switch g_asked{0};
+neo::Switch g_miss_switch{0};
+
+bool miss_switch() {
+  return neo::opt_in(
+      g_miss_switch, "LARP_NEO_PIPELINE_MISS_WORKER",
+      "a graphics pipeline not made at its first draw in play is made by an idle worker, not by the title's thread");
+}
+
+// Whether this thread is one of this module's.
+thread_local bool t_ahead_thread = false;
+
+// Pipelines this module made and kept; first asks in play, and those of them that found a pipeline of this
+// module's; misses given to a worker.
+std::atomic<u64> g_made{0}, g_first_asks{0}, g_hits{0}, g_to_worker{0}, g_scans{0};
+std::atomic<bool> g_started{false};
+// The keys of the pipelines this module made, for first_ask.
+std::mutex g_made_keys_mu;
+std::optional<std::unordered_set<std::string>> g_made_keys;
+// The process's private bytes when the first thread started.
+std::atomic<u64> g_private_at_start{0};
+// The process's private memory grew by the budget since the threads started: they stop, whatever the count says.
+std::atomic<bool> g_grown_full{false};
+
+// The candidates of the last scan, the best last (pop_back), and when it was made.
+std::mutex g_list_mu;
+std::vector<std::shared_ptr<Pending>> g_list;
+std::optional<Clock::time_point> g_list_at;
+// The least time between two scans of the pipelines.
+constexpr auto kScanEvery = seconds(30);
+
+// The budget and the cap of this run.
+std::pair<u64, u64> cap() {
+  static const std::pair<u64, u64> c = [] {
+    const std::optional<std::string> asked = neo::var("LARP_NEO_PIPELINES_AHEAD_MB");
+    return detail::cap_in(total_ram_gib(), view(asked), [](std::string_view text) { say(Level::Info, text); });
+  }();
+  return c;
+}
+
+// The process's private bytes.
+std::optional<u64> private_bytes() {
+  PROCESS_MEMORY_COUNTERS_EX c{};
+  c.cb = sizeof c;
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&c), sizeof c) == 0)
+    return std::nullopt;
+  return static_cast<u64>(c.PrivateUsage);
+}
+
+std::vector<std::shared_ptr<Pending>> scan(u64 most) {
+  State& s = state();
+  std::lock_guard lock(s.shared_mu);
+  return detail::scan_in(
+      s.shared, most,
+      [](const Pending& p) {
+        const auto* made = p.made.get();
+        return made == nullptr ? 0 : (*made == nullptr ? 1 : 2);
+      },
+      [](const Shaders& shaders) { return pipeline::detail::skipped(shaders).has_value(); },
+      [](std::string_view text) { say(Level::Info, text); });
+}
+
+// The next pipeline to make, or none for now.
+std::shared_ptr<Pending> next() {
+  std::lock_guard lock(g_list_mu);
+  if (g_list.empty() && (!g_list_at || Clock::now() - *g_list_at >= kScanEvery)) {
+    const u64 left = less(cap().second, g_made.load(kRelaxed));
+    g_list = scan(left);
+    g_list_at = Clock::now();
+    g_scans.fetch_add(1, kRelaxed);
+  }
+  if (g_list.empty()) return nullptr;
+  std::shared_ptr<Pending> p = std::move(g_list.back());
+  g_list.pop_back();
+  return p;
+}
+
+// Takes `p` for this thread to make, as a worker takes one (Queue::pop): under the queue's lock, where a first ask
+// queues it, so an ask before sees the pipeline untaken and one after finds it being made and waits for it.
+// Whether it took it.
+bool take(Pending& p, usize slot) {
+  std::lock_guard lock(state().queue_mu);
+  if (p.made.get() != nullptr || p.asked.load(kRelaxed) != kNotAsked || p.queue_state.load(kRelaxed) != kNotQueued)
+    return false;
+  p.queue_state.store(kMaking, kRelaxed);
+  p.maker.store(worker_id(slot), std::memory_order_release);
+  return true;
+}
+
+// The commit guard of the drawn pipelines is looked at again while it is set (the release sets it for the rest of
+// the run): lifted, and said, once the headroom is kResumeMargin past its floor.
+void recheck_commit() {
+  const auto commit = SystemCommit::sample();
+  if (commit && detail::resumes(commit->headroom()) && g_drawn_commit_low.exchange(false, kRelaxed))
+    say(Level::Info, std::format("neo pipelines ahead: Windows commit headroom is back past 6 GiB; drawn-pipeline "
+                                 "retention resumes headroom_mib={}",
+                                 commit->headroom() >> 20));
+}
+
+void report(std::string_view when) {
+  const u64 made = g_made.load(kRelaxed);
+  const auto [budget_mb, cap_n] = cap();
+  const u64 then = g_private_at_start.load(kRelaxed);
+  say(Level::Info,
+      std::format("neo pipelines ahead when=\"{}\" made_and_kept={} pipelines_at_most={} budget_mb={} "
+                  "by_the_cap_figure_mb={} process_private_mb_at_start={} process_private_mb_now={} "
+                  "first_asks_in_play={} of_them_made_ahead={} misses_given_to_a_worker={} scans={} commit_low={}",
+                  when, made, cap_n, budget_mb, (made * detail::kPerPipeline) >> 20, then >> 20,
+                  private_bytes().value_or(0) >> 20, g_first_asks.load(kRelaxed), g_hits.load(kRelaxed),
+                  g_to_worker.load(kRelaxed), g_scans.load(kRelaxed), g_drawn_commit_low.load(kRelaxed)));
+}
+
+void run(usize slot, bool reports) {
+  t_ahead_thread = true;
+  register_worker(slot);
+  set_own_thread_priority(false);
+  std::mutex& lock = g_priority_locks[slot];
+  std::atomic<u8>& mark = g_boosted[slot];
+  std::optional<bool> raised = false;
+  auto said = Clock::now();
+  u64 said_made = ~u64{0};
+  const auto [budget_mib, cap_n] = cap();
+  for (;;) {
+    if (reports && Clock::now() - said >= seconds(30) && said_made != g_made.load(kRelaxed)) {
+      said = Clock::now();
+      said_made = g_made.load(kRelaxed);
+      report("so far");
+    }
+    if (g_made.load(kRelaxed) >= cap_n) {
+      if (reports) report("the budget is full");
+      return;
+    }
+    if (g_grown_full.load(kRelaxed)) {
+      if (reports) report("the process grew by the budget");
+      return;
+    }
+    if (g_drawn_commit_low.load(kRelaxed)) {
+      std::this_thread::sleep_for(seconds(5));
+      recheck_commit();
+      continue;
+    }
+    if (detail::stands_back(holding_input(), g_in_wait.load(kRelaxed), g_waiting.load(kRelaxed))) {
+      std::this_thread::sleep_for(milliseconds(20));
+      continue;
+    }
+    const std::shared_ptr<Pending> p = next();
+    if (p == nullptr) {
+      std::this_thread::sleep_for(seconds(2));
+      continue;
+    }
+    if (!take(*p, slot)) continue;
+    // Below normal, unless a thread that waits for this pipeline raises it meanwhile; set back after it, as a
+    // worker (after_made).
+    raised = make::detail::set_own_priority(lock, mark, raised, false,
+                                            [](bool normal) { set_own_thread_priority(normal); });
+    {
+      const make::detail::Making making(p->maker, worker_id(slot));
+      p->make();
+    }
+    raised = make::detail::after_made(lock, mark, raised);
+    if (const auto* made = p->made.get(); made != nullptr && *made != nullptr) {
+      {
+        std::lock_guard keys(g_made_keys_mu);
+        if (!g_made_keys) g_made_keys.emplace();
+        g_made_keys->insert(p->key());
+      }
+      const u64 made_n = g_made.fetch_add(1, kRelaxed) + 1;
+      if (made_n % detail::kCheckEvery == 0) {
+        refresh_drawn_commit_guard();
+        if (detail::grown_past(g_private_at_start.load(kRelaxed), private_bytes(), budget_mib))
+          g_grown_full.store(true, kRelaxed);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool on() {
+  static const bool v =
+      neo::opt_in(g_asked, "LARP_NEO_PIPELINES_AHEAD", "graphics pipelines made ahead of their first draw and kept") &&
+      !make::detail::preload_asked(view(env("LARP_PRELOAD")));
+  return v;
+}
+
+bool keeps(bool compute, bool commit_low) { return detail::keeps_for(t_ahead_thread, compute, commit_low); }
+
+void first_ask(const std::string& key, bool made) {
+  if (!g_started.load(kRelaxed) || holding_input()) return;
+  g_first_asks.fetch_add(1, kRelaxed);
+  if (made) {
+    std::lock_guard keys(g_made_keys_mu);
+    if (g_made_keys && g_made_keys->contains(key)) g_hits.fetch_add(1, kRelaxed);
+  }
+}
+
+bool miss_to_worker(const Pending& p) {
+  const bool on_now = miss_switch();
+  const bool to_worker = detail::miss_to_worker_for(on_now, p.computes(), holding_input(), g_busy.load(kRelaxed),
+                                                    g_workers.load(kRelaxed));
+  if (to_worker) g_to_worker.fetch_add(1, kRelaxed);
+  return to_worker;
+}
+
+void hold_ended() {
+  if (!on() || g_started.exchange(true, kRelaxed)) return;
+  const auto [mib, cap_n] = cap();
+  if (cap_n == 0) {
+    say(Level::Info, std::format("neo pipelines ahead: none made, the budget keeps none budget_mb={}", mib));
+    return;
+  }
+  g_private_at_start.store(private_bytes().value_or(0), kRelaxed);
+  const std::optional<std::string> named = neo::var("LARP_NEO_PIPELINES_AHEAD_THREADS");
+  const usize threads = detail::threads_for(view(named));
+  for (usize n = 0; n < threads; ++n) {
+    // A slot of the workers' priority table past any worker, so a thread that waits for a pipeline this one is
+    // making raises it as it raises a worker (boost_maker).
+    const usize slot = kBoostable - 1 - n;
+    const bool spawned =
+        pipeline::detail::spawn(std::format("larp-neo-ahead-{}", n), [slot, n] { run(slot, n == 0); }, false, 0);
+    if (!spawned) say(Level::Warn, "neo pipelines ahead: a thread was not started error=CreateThread failed");
+  }
+  say(Level::Info, std::format("neo pipelines ahead: started, below normal priority, after the menu's hold threads={}",
+                               threads));
+}
+
+}  // namespace ahead
 
 std::string key_of_described(std::span<const std::pair<std::string_view, std::string_view>> shaders,
                              std::string_view described) {
@@ -1244,10 +1525,25 @@ void Pending::make() {
   const bool keep_quad = !compute && detail::keeps_quad_variant(base != nullptr, g_drawn_commit_low.load(kRelaxed));
   // One the title created during its world's load (LARP_KEEP_WORLD_LOAD) is
   // made and kept too, under the same commit guard.
+  // Neo common/0001: one made ahead by ahead's own threads is kept as one of the world's load is.
+  const bool made_ahead = ahead::keeps(compute, g_drawn_commit_low.load(kRelaxed));
   const bool in_world =
-      !compute && detail::kept_under_commit_guard(world.load(kRelaxed), g_drawn_commit_low.load(kRelaxed));
+      made_ahead ||
+      (!compute && detail::kept_under_commit_guard(world.load(kRelaxed), g_drawn_commit_low.load(kRelaxed)));
   const bool keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || in_world;
   const bool warming = needs_blob_only(keep_resident);
+  // Avoid producing disk blobs for unseen permutations on a translator change.
+  // Use the same locked handoff as a manifest hit. A concurrent first draw wins,
+  // and a later first draw takes the normal synchronous creation path.
+  static const bool profile = view(env("LARP_PROFILE_WARMUP")) == "1";
+  if (profile && warming && g_hold.load(kRelaxed) && keep_drawn_pipelines_enabled() &&
+      !async_pipelines_opt_in() && !g_drawn_commit_low.load(kRelaxed) &&
+      detail::can_defer_warmup(compute, base != nullptr, keep_resident, drawn_keys().size(),
+                               drawn_keys().contains(key_)) && release_if_unasked(keep_resident)) {
+    g_profile_deferred.fetch_add(1, kRelaxed);
+    notify_done();
+    return;
+  }
   // A pipeline made only for its blob, whose blob the warm manifest names and
   // is on disk, is passed over without being described: no translation, no
   // root signature.
@@ -1287,7 +1583,7 @@ void Pending::make() {
   Host host_pipeline = std::move(*warmed_or_made);
   if (host_pipeline == nullptr || !release_if_unasked(keep_resident)) {
     const bool is_made = host_pipeline != nullptr;
-    if (in_world && is_made) g_world_load_kept.fetch_add(1, kRelaxed);
+    if (in_world && !made_ahead && is_made) g_world_load_kept.fetch_add(1, kRelaxed);
     const u64 prev = (compute ? g_kept_compute : g_kept_for_draws).fetch_add(is_made ? 1 : 0, kRelaxed);
     if ((keep_drawn || keep_quad || in_world) && is_made && (prev + 1) % kDrawnCommitCheckStride == 0)
       refresh_drawn_commit_guard();
@@ -1337,44 +1633,7 @@ std::shared_ptr<Pending> created(std::shared_ptr<Pending> p) {
   return one;
 }
 
-const HostPipeline* ready(const std::shared_ptr<Pending>& p) {
-  const u64 frame = frame::current();
-  u64 not_asked = kNotAsked;
-  if (p->asked.load(kRelaxed) == kNotAsked && p->asked.compare_exchange_strong(not_asked, frame, kRelaxed)) {
-    // The next start makes the variant with its pipeline (listed).
-    if (p->base != nullptr) created::note_quad(p->base->key());
-    // The next start keeps it resident once made (drawn_before).
-    if (!p->computes()) created::note_drawn(p->key());
-  }
-  if (p->made.get() == nullptr) {
-    start(p, kRequested);
-    const detail::BudgetedWait how = detail::budgeted_wait(
-        p->lasting(), p->base != nullptr, p->dropped_once.load(kRelaxed), pipeline_wait_budget(), quad_variant_waits());
-    switch (how.kind) {
-      case detail::BudgetedWait::SkipQuadVariant:
-        // The draw falls back to the already-compiled base pipeline while
-        // workers compile this variant in the background: nothing of the
-        // frame's wait budget is spent.
-        break;
-      case detail::BudgetedWait::Wait:
-        wait_budgeted(*p, frame, how.budget);
-        // This pipeline has now lost a draw to the budget once; the next ask
-        // waits in full, so an unknown one-time draw can only be lost once.
-        if (p->made.get() == nullptr) p->dropped_once.store(true, kRelaxed);
-        break;
-      case detail::BudgetedWait::DefaultPath:
-        if (waits_for_all()) {
-          wait_for(p, frame);
-        } else {
-          wait(*p, frame);
-          if (p->made.get() == nullptr && p->lasting() && p->asked.load(kRelaxed) == frame) wait_lasting(p, frame);
-        }
-        break;
-    }
-  }
-  const auto* host = p->made.get();
-  return host != nullptr ? host->get() : nullptr;
-}
+const HostPipeline* ready(const std::shared_ptr<Pending>& p) { return detail::ready_with(p, ReadyCalls{}); }
 
 u64 waiting() noexcept { return g_waiting.load(kRelaxed); }
 u64 making_now() noexcept { return g_busy.load(kRelaxed) + g_here_now.load(kRelaxed); }
@@ -1416,6 +1675,17 @@ void wait_until_all_made() {
 }
 
 void render_phases_hooked() { g_phases_hooked.store(true, kRelaxed); }
+
+void note_gameplay_frames(u64 frames) noexcept {
+  g_non_gameplay_windows.store(0, kRelaxed);
+  g_gameplay_frames.fetch_add(frames, kRelaxed);
+}
+
+void note_non_gameplay_window() noexcept {
+  if (g_non_gameplay_windows.fetch_add(1, kRelaxed) + 1 >= 3) g_gameplay_frames.store(0, kRelaxed);
+}
+
+bool world_loaded() noexcept { return g_phases_done.load(kRelaxed) && g_gameplay_frames.load(kRelaxed) >= 120; }
 
 void configure_graphics_pipeline_residency(bool keep) {
   u8 unset = 0;
@@ -1630,6 +1900,19 @@ void forget_shared() {
   s.shared.clear();
 }
 
+bool async_pipelines_asked(std::optional<std::string_view> value) {
+  if (!value) return false;
+  const std::string v = lower(switches::detail::trimmed(*value));
+  return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+void set_phases_done(bool done) noexcept { g_phases_done.store(done, kRelaxed); }
+
+void forget_world_frames() noexcept {
+  g_gameplay_frames.store(0, kRelaxed);
+  g_non_gameplay_windows.store(0, kRelaxed);
+}
+
 }  // namespace detail
 
 }  // namespace larp::gpu::pipeline::make
@@ -1647,5 +1930,7 @@ bool holding_input() noexcept { return make::holding_input(); }
 void wait_until_all_made() { make::wait_until_all_made(); }
 void render_phases_hooked() { make::render_phases_hooked(); }
 void configure_graphics_pipeline_residency(bool keep) { make::configure_graphics_pipeline_residency(keep); }
+void note_gameplay_frames(u64 frames) noexcept { make::note_gameplay_frames(frames); }
+void note_non_gameplay_window() noexcept { make::note_non_gameplay_window(); }
 
 }  // namespace larp::gpu::pipeline

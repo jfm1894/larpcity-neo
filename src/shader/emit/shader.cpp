@@ -8,7 +8,63 @@
 #include <string>
 
 #include "larp/shader/emit/emit.h"
+#include "larp/shader/emit/mesh_link.h"
 #include "larp/shader/emit/sites.h"
+
+namespace larp::shader::emit {
+namespace {
+struct LinkRequest {
+  bool pixel = true;
+  bool applied = false;
+  std::vector<container::SigElement> omitted;
+};
+thread_local LinkRequest* link_request = nullptr;
+
+bool specialize(LinkRequest& request, bitcode::Module& m, std::vector<container::SigElement>& fields) {
+  request.applied = false;
+  if (request.pixel) request.omitted.clear();
+  std::vector<u32> ids;
+  std::vector<container::SigElement> kept;
+  for (const auto& e : fields) {
+    bool drop = false;
+    if (e.kind == 0 && e.row && e.interp != 6 && e.interp != 7) {
+      if (request.pixel) {
+        drop = e.usage == 0;
+        if (drop) request.omitted.push_back(e);
+      } else {
+        drop = std::ranges::any_of(request.omitted, [&](const auto& other) {
+          return e.name == other.name && e.index == other.index && e.row == other.row &&
+                 e.col == other.col && e.cols == other.cols && e.comp == other.comp;
+        });
+      }
+    }
+    ids.push_back(drop ? bitcode::kOmitted : static_cast<u32>(kept.size()));
+    if (!drop) kept.push_back(e);
+  }
+  if (fields.size() - kept.size() != request.omitted.size()) return false;
+  if (!bitcode::remap_signature(m, ids, request.pixel)) return false;
+  fields = std::move(kept);
+  request.applied = true;
+  return true;
+}
+}  // namespace
+
+std::optional<MeshPair> link_mesh(std::span<const u8> mesh, std::span<const u8> pixel) {
+  if (link_request || !translation_options().sdk_layout) return std::nullopt;
+  LinkRequest request;
+  struct Reset {
+    ~Reset() { link_request = nullptr; }
+  } reset;
+  link_request = &request;
+  auto ps = translate(pixel);
+  if (!ps || !request.applied || request.omitted.empty()) return std::nullopt;
+  request.pixel = false;
+  request.applied = false;
+  auto ms = translate(mesh);
+  if (!ms || !request.applied) return std::nullopt;
+  return MeshPair{std::move(*ms), std::move(*ps), request.omitted.size()};
+}
+}  // namespace larp::shader::emit
 
 namespace larp::shader::emit::shader {
 namespace {
@@ -167,6 +223,34 @@ V Shader::op(usize block, std::string_view name, Attr attr, Ty ret, u32 opcode, 
     default:
       break;
   }
+  return emit_op(block, name, attr, ret, opcode, args);
+}
+
+V Shader::table_row(usize block, V handle, V base, u32 row) {
+  // HostHeap::heap_view only encodes offsets in [0, kConstantsReach].
+  // Standalone views start at zero. Bound the base even if the descriptor
+  // is malformed, then add a static offset in the remaining address room.
+  const bool shared = shared_row_bound(row);
+  if (shared) {
+    base = op(block, "binary.i32", Attr::ReadNone, t.i32, 40,
+              {base, m.i32_const(static_cast<u32>(kConstantsReach))});
+  }
+  const V byte = m.bin(block, Bin::Add, base, m.i32_const(row << 4));
+  const std::array args{handle, byte, m.undef(t.i32), m.i8_const(15), m.i32_const(4)};
+  if (!shared) return op(block, "rawBufferLoad.f32", Attr::ReadOnly, t.res_ret, 139, args);
+  return emit_op(block, "rawBufferLoad.f32", Attr::ReadOnly, t.res_ret, 139, args);
+}
+
+V Shader::table_slot(usize block, V address) {
+  // (address >> 5) * 4 is at most 0x1ffffffc for every 32-bit input.
+  const V index = m.bin(block, Bin::LShr, address, m.i32_const(5));
+  const V byte = m.bin(block, Bin::Shl, index, m.i32_const(2));
+  const V h = root_srv_handle(kSlotTables);
+  const std::array args{h, byte, m.undef(t.i32), m.i8_const(1), m.i32_const(4)};
+  return emit_op(block, "rawBufferLoad.f32", Attr::ReadOnly, t.res_ret, 139, args);
+}
+
+V Shader::emit_op(usize block, std::string_view name, Attr attr, Ty ret, u32 opcode, std::span<const V> args) {
   V f{};
   if (const auto found = m.existing_dx_op(name, ret, t.i32, args)) {
     f = *found;
@@ -204,18 +288,20 @@ V Shader::user_data_handle() {
   return annotate(block, h, 13, 0xFFFF'FFFFu);
 }
 
-V Shader::root_cbv_handle(u8 slot) {
-  for (const auto& r : root_cbvs) {
+V Shader::root_cbv_handle(u8 slot, bool table) {
+  auto& handles = table ? table_cbvs : root_cbvs;
+  const u32 space = table ? resource::kTableCbvSpace : kRootCbvSpace;
+  for (const auto& r : handles) {
     if (r.first == slot) return r.second;
   }
   const V r = m.i32_const(u32{slot});
-  const std::array<V, 4> fields{r, r, m.i32_const(kRootCbvSpace), m.i8_const(2)};
+  const std::array<V, 4> fields{r, r, m.i32_const(space), m.i8_const(2)};
   const V bind = m.aggregate(t.bind, fields);
   const V f = m.bool_const(false);
   const usize block = entry;
   V h = op(block, "createHandleFromBinding", Attr::ReadNone, t.handle, 217, {bind, r, f});
   h = annotate(block, h, 13, 65536);
-  root_cbvs.emplace_back(slot, h);
+  handles.emplace_back(slot, h);
   return h;
 }
 
@@ -368,6 +454,26 @@ void Shader::kill_by_quad_mask(usize block, usize position, V mask) {
 }
 
 std::vector<u8> Shader::finish() {
+  if (link_request != nullptr) {
+    if (link_request->pixel ? !pixel : !mesh.has_value()) return {};
+    if (!specialize(*link_request, m, pixel ? inputs : outputs)) return {};
+    if (mesh && container::mesh_output_bytes(outputs, prims, mesh->max_vertices, mesh->max_primitives) >
+                    container::kMeshOutputLimit) return {};
+  }
+  const bool sdk = translation_options().sdk_layout;
+  if (sdk && pixel) {
+    // A packed row must have a single interpolation mode. Unread
+    // floating-point fields keep the default linear declaration even
+    // when a live neighbor uses constant interpolation. Change only
+    // these unused fields and never touch sample-frequency inputs.
+    for (auto& unused : inputs) {
+      if (!unused.row || unused.kind != 0 || unused.comp != 9 || unused.usage != 0 || unused.interp != 2) continue;
+      const bool flat = std::ranges::any_of(inputs, [&](const SigElement& other) {
+        return other.row == unused.row && other.usage != 0 && other.interp == 1;
+      });
+      if (flat) unused.interp = 1;
+    }
+  }
   const u32 ud_size = next_multiple_of(user_data * 4, 16);
   fix_user_data_size(ud_size);
   // The clean-up, before anything is declared about the code: a feature whose
@@ -379,6 +485,7 @@ std::vector<u8> Shader::finish() {
     const auto used = m.usage();
     const std::pair<u64, bool> table[] = {
         {flags::kWaveOps, used.wave_ops},
+        {flags::kNative16, used.native16},
         {flags::kInt64, used.int64},
         {flags::kTypedUavLoads, used.typed_uav_loads},
         {flags::kResourceHeap, used.heap_views},
@@ -395,7 +502,8 @@ std::vector<u8> Shader::finish() {
     const V c = m.i32_const(v);
     return m.md_value(c);
   };
-  if (user_data > 0 || samplers > 0 || !root_cbvs.empty() || !root_srvs.empty() || !root_uavs.empty()) {
+  if (user_data > 0 || samplers > 0 || !root_cbvs.empty() || !table_cbvs.empty() ||
+      !root_srvs.empty() || !root_uavs.empty()) {
     const Md empty = m.md_str("");
     std::optional<Md> cbvs;
     Ops cbv_list;
@@ -415,22 +523,22 @@ std::vector<u8> Shader::finish() {
     const Ty cbv_ty = m.named_struct("RootCbv", {blob});
     const Ty cbv_ptr = m.ptr(cbv_ty);
     const V cbv_undef = m.undef(cbv_ptr);
-    {
-      const auto cbv_slots = root_cbvs;
-      for (const auto& entry_slot : cbv_slots) {
+    for (const bool table : {false, true}) {
+      const u32 space = table ? resource::kTableCbvSpace : kRootCbvSpace;
+      for (const auto& entry_slot : table ? table_cbvs : root_cbvs) {
         const u8 slot = entry_slot.first;
         Ops ops{
             i32c(static_cast<u32>(cbv_list.size())),
             m.md_value(cbv_undef),
             empty,
-            i32c(kRootCbvSpace),
+            i32c(space),
             i32c(u32{slot}),
             i32c(1),
             i32c(65536),
             std::nullopt,
         };
         cbv_list.emplace_back(m.md_node(std::move(ops)));
-        bindings.push_back(Binding{2, kRootCbvSpace, u32{slot}, 13});
+        bindings.push_back(Binding{2, space, u32{slot}, 13});
       }
     }
     if (!cbv_list.empty()) cbvs = m.md_node(std::move(cbv_list));
@@ -688,6 +796,7 @@ std::vector<u8> Shader::finish() {
   if ((flags & flags::kTypedUavLoads) != 0) features |= 0x800;
   if ((flags & flags::kRovs) != 0) features |= 0x1000;
   if ((flags & flags::kWaveOps) != 0) features |= 0x4000;
+  if ((flags & flags::kNative16) != 0) features |= 0x4'0000;
   if ((flags & flags::kInt64) != 0) features |= 0x8000;
   if ((flags & flags::kBarycentrics) != 0) features |= 0x2'0000;
   if ((flags & flags::kResourceHeap) != 0) features |= 0x200'0000;
@@ -697,8 +806,8 @@ std::vector<u8> Shader::finish() {
   if ((flags & flags::kRaytracingTier11) != 0) features |= 0x10'0000;
   std::array<u8, 8> sfi0{};
   for (usize i = 0; i < 8; ++i) sfi0[i] = static_cast<u8>(features >> (8 * i));
-  const std::vector<u8> isg1 = container::signature(inputs, true);
-  const std::vector<u8> osg1 = container::signature(outputs, false);
+  const std::vector<u8> isg1 = container::signature(inputs, true, sdk);
+  const std::vector<u8> osg1 = container::signature(outputs, false, sdk);
   const bool flag =
       pixel ? std::any_of(outputs.begin(), outputs.end(), [](const SigElement& o) { return o.kind >= 17 && o.kind <= 19; })
             : std::any_of(outputs.begin(), outputs.end(), [](const SigElement& o) { return o.kind == 3; });
@@ -713,9 +822,9 @@ std::vector<u8> Shader::finish() {
   psv_in.bindings = bindings;
   psv_in.threads = host_threads().value_or(std::array<u32, 3>{});
   psv_in.wave_size = wave_size;
-  const std::vector<u8> psv0 = container::psv(psv_in);
+  const std::vector<u8> psv0 = container::psv(psv_in, sdk);
   const std::array<u8, 20> hash{};
-  const std::vector<u8> psg1 = container::signature(prims, false);
+  const std::vector<u8> psg1 = container::signature(prims, false, sdk);
   std::vector<container::Part> parts{
       {{'S', 'F', 'I', '0'}, sfi0},
       {{'I', 'S', 'G', '1'}, isg1},

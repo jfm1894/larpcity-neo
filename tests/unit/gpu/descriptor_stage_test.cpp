@@ -189,6 +189,33 @@ TEST(gpu_stage_entries_of_placed_views_end_when_what_they_view_leaves) {
   CK(st::detail::counted(st::detail::kNNamedEnded) == ended_before + 3);
 }
 
+// Entries given back by a range's leaving are given out again last-ended-first, at the next generation, and a
+// record named again keeps its entry (the named/left nodes are reused, h37).
+TEST(gpu_stage_named_entries_given_back_in_order) {
+  using st::detail::named;
+  const u64 base = 0x7'A5E0'0000ull;
+  const auto key = [](u32 n) { return u64{ds::kPlaced << ds::kKindShift | 0x222} << 32 | (0xB000 + n); };
+  const auto a = named(key(1), base + 0x1000);
+  const auto b = named(key(2), base + 0x2000);
+  const auto b2 = named(key(3), base + 0x2000);
+  const auto c = named(key(4), base + 0x3000);
+  RQ(a && b && b2 && c);
+  CK(named(key(2), base + 0x2000) == b);
+  st::left(base + 0x2000, base + 0x3001);  // b, b2, c end, in that order
+  const auto d = named(key(5), base + 0x9000);
+  RQ(d.has_value());
+  CK(d->first == c->first && d->second == c->second + 1);
+  CK(named(key(5), base + 0x9000) == d);  // a hit while spare nodes exist
+  const auto e = named(key(6), base + 0x9000);
+  RQ(e.has_value());
+  CK(e->first == b2->first && e->second == b2->second + 1);
+  const auto f = named(key(2), base + 0x2000);
+  RQ(f.has_value());
+  CK(f->first == b->first && f->second == b->second + 1);
+  CK(named(key(1), base + 0x1000) == a);
+  st::left(base, base + 0x10000);
+}
+
 TEST(gpu_stage_views_of_nothing_and_ways) {
   CK(st::of_nothing(ds::Shader{0, {}}) && st::of_nothing(ds::Unordered{0, 0, {}}));
   CK(!st::of_nothing(ds::Shader{0x1000, {}}) && !st::of_nothing(ds::Constant{0x1000, 256}) && !st::of_nothing(ds::Placed{}));

@@ -257,7 +257,12 @@ std::expected<Flow, IsaError> control(const Instruction& inst, usize len,
   return f;
 }
 
-std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> code) {
+namespace {
+
+// gfx10/mod.rs walk_code: decode's walk, which `stop` ends early (then the instructions kept so far): it is
+// called with each instruction newly reached and its flow, before the instruction is kept.
+template <class Stop>
+std::expected<std::vector<Instruction>, IsaError> walk_code(std::span<const u8> code, Stop&& stop) {
   if (code.size() % 4 != 0) return isa(code.size(), "code size is not a multiple of 4");
   std::map<usize, Instruction> found;
   std::vector<usize> pending{0};
@@ -275,6 +280,12 @@ std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> cod
       const usize next = offset + 4 * inst->words.size();
       const auto f = control(*inst, code.size(), before);
       if (!f) return std::unexpected(f.error());
+      if (stop(*inst, *f)) {
+        std::vector<Instruction> kept;
+        kept.reserve(found.size());
+        for (auto& [o, i] : found) kept.push_back(std::move(i));
+        return kept;
+      }
       found.emplace(offset, std::move(*inst));
       if (f->kind == Flow::Next) {
         offset = next;
@@ -295,6 +306,26 @@ std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> cod
     if (list[k - 1].offset + 4 * list[k - 1].words.size() > list[k].offset)
       return isa(list[k].offset, "a branch lands inside an instruction");
   return list;
+}
+
+}  // namespace
+
+std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> code) {
+  return walk_code(code, [](const Instruction&, const Flow&) { return false; });
+}
+
+CodeFeatures scan_features(std::span<const u8> code) {
+  CodeFeatures features;
+  const auto walked = walk_code(code, [&](const Instruction& inst, const Flow& flow) {
+    const std::optional<std::string_view> name = inst.name();
+    if (inst.encoding == Encoding::Mimg && name && name->starts_with("image_bvh")) features.bvh = true;
+    if (name && (*name == "v_perm_b32" || name->starts_with("v_movrel"))) features.perm_or_indexed_vgpr = true;
+    if ((name && *name == "s_setpc_b64") ||
+        ((flow.kind == Flow::Jump || flow.kind == Flow::Branch) && flow.target <= inst.offset))
+      features.backward_branch = true;
+    return features.is_all();
+  });
+  return walked ? features : CodeFeatures::all();
 }
 
 }  // namespace larp::shader::gfx10

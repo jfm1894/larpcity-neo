@@ -150,7 +150,8 @@ TEST(gpu_host_report_the_card_clock_counts_idle_both_and_held) {
   CK(s.both == 500u);
   // Compute waits for graphics; it stands at the wait from 600 to 900.
   ho::card_clock_wait(s, 1, 42);
-  CK(s.waits[1].size() == 1 && s.waits[1].front() == std::pair<u64, u64>{1, 42});
+  CK(s.waits[1].size() == 1 && s.waits[1].front().before == 1 && s.waits[1].front().value == 42 &&
+     !s.waits[1].front().copy);
   ho::card_clock_held_from(s, 1, 600);
   CK(!s.both && c.card_clock_us[3].load() == 100);
   ho::card_clock_held_until(s, 1, 900);
@@ -163,6 +164,61 @@ TEST(gpu_host_report_the_card_clock_counts_idle_both_and_held) {
   CK(s.idle[0] == 1'000u && !s.none && c.card_clock_us[3].load() == 200);
   ho::card_clock_reached(s, 1, 1, 1'200);
   CK(s.none && s.none->first == 1'200);
+  reset_counters();
+}
+
+TEST(gpu_host_graphics_gaps_are_disjoint_and_cross_windows) {
+  reset_counters();
+  auto s = ho::clock_state_at(0);
+  s.gaps.watching = true;
+  ho::card_clock_sent(s, 1, 100);  // Compute busy throughout the graphics gap.
+  ho::working_at(true, 1'000);
+  ho::working_at(false, 3'000);
+  ho::graphics_present_at(s, true, 3'000);
+  ho::card_clock_sent(s, 0, 6'000);
+  ho::graphics_present_at(s, false, 7'000);  // Last ms overlapped work.
+  ho::graphics_copy_at(s, true, 8'000);
+  ho::graphics_copy_at(s, false, 9'000);
+  ho::card_clock_held_from(s, 0, 10'000);
+  ho::card_clock_held_until(s, 0, 12'000);
+  CK(!ho::graphics_frame_at(s, 59'999'000));
+  ho::graphics_present_at(s, true, 59'999'100);
+  ho::card_clock_reached(s, 0, 1, 59'999'500);
+  const auto window = ho::graphics_frame_at(s, 60'000'000);
+  REQUIRE(window);
+  CK(window->frames == 2 && window->sends == 1);
+  CK(window->title == 1'000 && window->preparing == 2'000 && window->present == 3'500);
+  CK(window->copy == 1'000 && window->compute == 2'000);
+  const auto text = ho::graphics_gap_text(*window, true);
+  CK(has(text, "total 4.750") && has(text, "copy queue 0.500") && has(text, "Present 1.750"));
+  CK(has(ho::graphics_gap_text(*window, false), "unavailable"));
+  ho::graphics_present_at(s, false, 60'000'700);
+  CK(s.gaps.present == 700 && s.gaps.frames == 0 && s.gaps.copy == 0 && s.gaps.watching);
+  reset_counters();
+}
+
+TEST(gpu_host_graphics_clock_keeps_copy_dependencies_in_order) {
+  reset_counters();
+  auto s = ho::clock_state_at(0);
+  ho::card_clock_wait(s, 0, 1, true);
+  ho::card_clock_wait(s, 0, 2, true);
+  ho::card_clock_wait(s, 0, 7);
+  ho::card_clock_wait(s, 0, 3, true);
+  ho::card_clock_sent(s, 0, 100);
+  ho::card_clock_wait(s, 0, 4, true);
+  const auto& w = s.waits[0];
+  REQUIRE(w.size() == 4);
+  CK(w[0].copy && w[0].value == 2 && !w[1].copy && w[1].value == 7);
+  CK(w[2].copy && w[2].before == 0 && w[3].copy && w[3].before == 1);
+  CK(s.gaps.copy_waits == 4 && s.gaps.title == 100 && s.gaps.copy == 0);
+  // A delayed wake of the dependency watcher cannot count past the
+  // graphics completion or into the next window twice.
+  ho::graphics_copy_at(s, true, 59'999'900);
+  const auto first = ho::graphics_frame_at(s, 60'000'000);
+  CK(first && first->copy == 100);
+  ho::card_clock_reached(s, 0, 1, 60'000'120);
+  ho::graphics_copy_at(s, false, 60'000'500);
+  CK(s.gaps.copy == 120 && s.gaps.title == 380);
   reset_counters();
 }
 

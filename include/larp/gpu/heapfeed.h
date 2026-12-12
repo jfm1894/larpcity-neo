@@ -12,7 +12,9 @@
 // copy of them into the card buffer is queued. Ahead of every host
 // submission the copies queued so far go to the copy queue (host,
 // Host::copy_send), and the submission's queue waits for them
-// (Host::behind_copies). Nothing comes back from the card and nothing is
+// (Host::behind_copies); between submissions the copy feeder sends them
+// sooner (host_sends.h's feed_copies), the same bytes since they were taken
+// at the announcement. Nothing comes back from the card and nothing is
 // compared: the card's own writes live in the card buffer alone, and the
 // ranges the card alone writes (the title's frame heaps 4 and 5, cards_own)
 // are never a copy's destination.
@@ -176,6 +178,11 @@ void line(f64 frames);
 // batch them with its other copies in one copy_send call: the copies and
 // the card buffer.
 [[nodiscard]] std::optional<std::pair<std::vector<Queued>, Kept>> take_for_send(u64 number);
+// take_for_send of the first `most` copies queued (at least one), in the
+// order queued: the rest stay queued (queued() still true), ahead of what is
+// queued after, for whichever send comes next. For the copy feeder, which
+// holds the submission lock while it sends (host_sends.h's feed_copies).
+[[nodiscard]] std::optional<std::pair<std::vector<Queued>, Kept>> take_for_send(u64 number, usize most);
 // Ahead of host submission `number`'s lists: every copy queued so far goes
 // to the copy queue (Host::copy_send), in the order queued, the staging
 // pieces taken by `number`. The submission's queue goes behind them where

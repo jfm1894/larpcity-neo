@@ -46,6 +46,7 @@ struct HostShader {
   // Root CBVs, SRVs and UAVs the shader reads: root parameter indices, each
   // bound as b/t/u<index> in kRootCbvSpace.
   std::vector<u8> root_cbvs, root_srvs, root_uavs;
+  std::vector<shader::resource::TableCbv> table_cbvs;
   // Heap descriptors that can be selected from root state at bind time.
   std::vector<shader::resource::RootIndexedView> root_indexed_views;
   // Table descriptors (root parameter, dword in the table) whose buffer the

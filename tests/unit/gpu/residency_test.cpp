@@ -120,6 +120,9 @@ TEST(gpu_residency_set_for_all_tiers_by_the_host) {
 TEST(gpu_perf_flags_values) {
   namespace pf = larp::gpu::perf_flags;
   CHECK(pf::flag_on(std::nullopt));
+  CHECK(!pf::opted_in(std::nullopt));
+  for (const char* on : {"1", "on", " On ", "1\t"}) CHECK(pf::opted_in(on));
+  for (const char* off : {"0", "off", "OFF", "", "unknown"}) CHECK(!pf::opted_in(off));
   for (const char* on : {"1", "on", "", "offs", "00"}) CHECK(pf::flag_on(on));
   for (const char* off : {"0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"}) CHECK(!pf::flag_on(off));
   // A test's own answer, and the environment's back.

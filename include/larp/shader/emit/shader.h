@@ -214,6 +214,15 @@ inline constexpr u32 kUserGroupBase = 0x104;
 // by the pixel stage a pipeline without one gets in its variant
 // (`quad_mask_ps`). (`sites::kUserRtas` takes 0x105 to 0x108.)
 inline constexpr u32 kUserQuadMask = 0x109;
+// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+// every other user-data read of a graphics stage adds it to its row
+// (lower.rs `user_at`, `user_zero_wanted`), so the row is one the driver
+// cannot know when it compiles the program: NVIDIA drivers (seen on
+// generations 20 to 50, drivers 566 to 621) return stale values for some reads
+// of root constants at a row the code names, in pixel programs of
+// mesh-shader pipelines (objects drawn black or flashing). The same rows read
+// at an unknown row are always right. (Neo patch upstream/0105.)
+inline constexpr u32 kUserZero = 0x10a;
 
 // `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 namespace flags {
@@ -223,6 +232,8 @@ inline constexpr u64 kDoubles = u64{1} << 2;
 inline constexpr u64 kEarlyDepth = u64{1} << 3;
 inline constexpr u64 kStencilRef = u64{1} << 11;
 inline constexpr u64 kTypedUavLoads = u64{1} << 13;
+// LowPrecisionPresent and UseNativeLowPrecision (SM 6.2).
+inline constexpr u64 kNative16 = (u64{1} << 5) | (u64{1} << 23);
 inline constexpr u64 kWaveOps = u64{1} << 19;
 inline constexpr u64 kBarycentrics = u64{1} << 22;
 inline constexpr u64 kInt64 = u64{1} << 20;
@@ -293,7 +304,7 @@ class Shader {
   // Bit n: immediate sampler n is a comparison sampler.
   u64 cmp_samplers = 0;
   // Root CBVs read, by root parameter index, with their handles.
-  std::vector<std::pair<u8, V>> root_cbvs;
+  std::vector<std::pair<u8, V>> root_cbvs, table_cbvs;
   // Root SRVs (raw buffers) read, likewise.
   std::vector<std::pair<u8, V>> root_srvs;
   // Root UAVs (raw buffers) read or written, likewise.
@@ -346,6 +357,13 @@ class Shader {
   // The thread-group shared memory: `[lds_dwords x i32]` in address space 3.
   V lds();
 
+  // One base clamp shared by fixed rows of a table constant view.
+  static constexpr bool shared_row_bound(u32 row) {
+    return row <= (0x7fff'ffc0u - kConstantsReach) / 16;
+  }
+  V table_row(usize block, V handle, V base, u32 row);
+  V table_slot(usize block, V address);
+
   // Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
   V op(usize block, std::string_view name, Attr attr, Ty ret, u32 opcode, std::span<const V> args);
   V op(usize block, std::string_view name, Attr attr, Ty ret, u32 opcode, std::initializer_list<V> args) {
@@ -356,7 +374,7 @@ class Shader {
   V user_data_handle();
   // The handle of the root CBV of root parameter `slot`, made in the entry
   // block.
-  V root_cbv_handle(u8 slot);
+  V root_cbv_handle(u8 slot, bool table = false);
   // The handle of the root SRV (a raw buffer) of root parameter `slot`.
   V root_srv_handle(u8 slot);
   // The handle of the host ray-tracing structure `t<slot>` in kRootCbvSpace
@@ -390,6 +408,7 @@ class Shader {
   [[nodiscard]] std::vector<u8> finish();
 
  private:
+  V emit_op(usize block, std::string_view name, Attr attr, Ty ret, u32 opcode, std::span<const V> args);
   // The user-data buffer's annotation carries its size, known only now.
   void fix_user_data_size(u32 size);
   std::optional<Md> signature_md(const std::vector<SigElement>& elements);

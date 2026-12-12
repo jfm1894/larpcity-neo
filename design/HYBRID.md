@@ -89,6 +89,10 @@ the objects it hands out), which are Win64 function pointers either way.
 - A diagnostics build of the Rust (`--features diagnostics`) is not wired
   into CMake yet; the pass recorder and `texevents::mips` exports need it.
 
+### Third-party sources
+
+- `third_party/nis`: NVIDIA Image Scaling SDK 1.0.3 (MIT, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES; `LICENSE.txt`), `NIS_Main.hlsl` and `NIS_Scaler.h` unchanged with their headers, as the release's `larp-gpu/src/nis/`. `src/gpu/sharpen_nis.cpp` holds their text as sharpen.rs embeds it, for the sharpening pass on DLSS's picture (`gpu/sharpen.h`).
+
 ### Log
 
 The Rust layer logs with `tracing`. `larp_rs_log_init` installs a small
@@ -546,6 +550,7 @@ place where it stops short is a comment there. Together:
 | Seat and weapon reads (`larp-hle` `vehicle.rs`): keyboard driving, the vehicle camera's auto-center | `hle/vehicle.h` answers "on foot"; the `controls.ini` keys that need it are read and named as without effect |
 | PlayStation pads (`modules/gameinput/playstation.rs`, `haptics.rs`), their button symbols (`prompts/playstation.rs`) | not ported: pads are XInput's and SDL's; where `LARP_PROMPTS` picks the PlayStation style the title's own pictures stay and the run says so |
 | Keyboard key caps for the button prompts (`LARP_PROMPTS`, `prompts.rs`) | ported and placed by `larp run` (`apps/larp/prompts.cpp`): `auto` picks key caps when mouse and keyboard is asked for or no pad is connected |
+| The frame capture's PNG compression (`larp-gpu` `capture.rs`, `LARP_CAPTURE`: zlib-rs at level 3) | the C++ capture (`gpu/capture.h`, gpu-mods-d-5) writes the picture's zlib stream in stored (uncompressed) deflate blocks: the PNGs are valid and larger. The level-3 encoder (gpu-mods-d-6) comes after the switch-on |
 
 Two things kept as the release has them, although they look like mistakes:
 

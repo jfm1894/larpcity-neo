@@ -17,6 +17,7 @@
 #include "check.h"
 #include "larp/gpu/heapfeed.h"
 #include "larp/gpu/list.h"
+#include "larp/gpu/perf_flags.h"
 #include "larp/gpu/queue.h"
 #include "larp/gpu/staging.h"
 
@@ -556,6 +557,52 @@ TEST(gpu_heapfeed_feeds_the_heap_from_title_memory_at_announcements) {
   CHECK(!hf::made() && !hf::queued() && !hf::holds(start, 1));
   free_blocks();
   g_times = false;
+  hf::set_heapfeed_hooks(before);
+  st::set_staging_hooks(staging_before);
+}
+
+TEST(gpu_heapfeed_partial_drains_preserve_order_across_appends_and_compaction) {
+  namespace pf = gpu::perf_flags;
+  const auto staging_before = st::staging_hooks();
+  const auto before = hf::heapfeed_hooks();
+  st::set_staging_hooks(plain_staging());
+  hf::set_heapfeed_hooks(plain_feed());
+  for (const bool cursor : {false, true}) {
+    hd::reset();
+    pf::detail::force(pf::Flag::OptFeedCursor, cursor);
+    g_finished = 0;
+    hf::hooked();
+    std::vector<u8> bytes(4096, 0x33);
+    const usize start = reinterpret_cast<usize>(bytes.data());
+    REQUIRE(hf::fill(std::make_shared<const int>(1), start, bytes.size(), nullptr));
+    REQUIRE(hf::take_for_send(1).has_value());
+    for (usize i = 0; i < 9; ++i) hf::written(start + i * 256, 64, hf::Event::Flip);
+    usize next = 0;
+    for (u64 n = 2; n <= 5; ++n) {
+      CHECK(hf::queued());
+      const auto part = hf::take_for_send(n, 2);
+      REQUIRE(part && part->first.size() == 2);
+      for (const auto& q : part->first) {
+        CHECK(q.at == next * 256 && q.len == 64 && q.pieces == 1);
+        ++next;
+      }
+      if (n == 2) hf::written(start + 9 * 256, 64, hf::Event::Flip);
+    }
+    const auto tail = hf::take_for_send(6);
+    REQUIRE(tail && tail->first.size() == 2);
+    CHECK(tail->first[0].at == 8 * 256 && tail->first[1].at == 9 * 256);
+    CHECK(!hf::queued() && !hf::take_for_send(7));
+    // The title takes the entire tail with a moved-from prefix still present.
+    for (usize i = 0; i < 6; ++i) hf::written(start + i * 256, 64, hf::Event::Flip);
+    const auto first = hf::take_for_send(8, 1);
+    REQUIRE(first && first->first.size() == 1 && first->first.front().at == 0);
+    const auto rest = hf::take_for_send(9);
+    REQUIRE(rest && rest->first.size() == 5);
+    CHECK(rest->first.front().at == 256 && rest->first.back().at == 5 * 256 && !hf::queued());
+    hd::reset();
+    free_blocks();
+  }
+  pf::detail::force(pf::Flag::OptFeedCursor, std::nullopt);
   hf::set_heapfeed_hooks(before);
   st::set_staging_hooks(staging_before);
 }

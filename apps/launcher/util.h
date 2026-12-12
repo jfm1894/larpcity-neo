@@ -51,6 +51,16 @@ using Result = std::expected<T, std::string>;
 [[nodiscard]] bool is_folder(const Path& path) noexcept;
 // No folder, or one with nothing in it.
 [[nodiscard]] bool is_empty_folder(const Path& path) noexcept;
+// Whether two paths name the same folder (as Windows sees it: case, `..`, links).
+[[nodiscard]] bool same_folder(const Path& a, const Path& b) noexcept;
+
+// The folder that has `inside` (a file, as bin\larp.exe) in it, from a folder the player picked that may be
+// one level off: the folder picked itself, else a folder above it (a folder inside the one meant was picked),
+// else a folder in it, up to `depth` levels down, nearest and then first by name (the folder above the one
+// meant was picked). `except` and what is in it are passed over below the folder picked. At most a few
+// thousand folders are looked into. None when there is none.
+[[nodiscard]] std::optional<Path> find_folder_with(const Path& picked, const Path& inside, int depth = 1,
+                                                   const Path& except = {});
 
 // 12.3 GB, 512 MB, 14 KB.
 [[nodiscard]] std::string size_text(u64 bytes);

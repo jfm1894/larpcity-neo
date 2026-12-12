@@ -167,6 +167,16 @@ std::vector<Scene> scenes() {
                                           "larp.exe+0x3A51C0 - see logs\\crash-20261209-140512.txt";
                    app.s.end.crash_file = app.s.root / L"logs" / L"crash-20261209-140512.txt";
                  }});
+  out.push_back({L"12-play-first-start", [](App& app, ui::Input&) {
+                   // No game folder yet, and a pick that was not the game's.
+                   app.s.page = Page::Play;
+                   app.s.game_dir.reset();
+                   app.s.have_title = false;
+                   app.s.folder_failed = true;
+                   app.s.folder_said = "title_program.exe is not in D:\\Downloads, above it or in the folders in it. "
+                                       "The game folder was left as it was: choose the folder that has "
+                                       "title_program.exe in it.";
+                 }});
   out.push_back({L"3-this-pc", [](App& app, ui::Input&) { app.s.page = Page::ThisPc; }});
   out.push_back({L"4-this-pc-apply", [](App& app, ui::Input& input) {
                    app.s.page = Page::ThisPc;

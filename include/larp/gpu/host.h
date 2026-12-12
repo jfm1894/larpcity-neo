@@ -19,6 +19,7 @@
 
 struct ID3D12Device;
 struct ID3D12Resource;
+struct ID3D12Heap;
 
 namespace larp::gpu::hostmem {
 enum class Pool : usize;
@@ -44,7 +45,7 @@ enum class DebugInterface : u8 { Debug, Dred };
 struct CreateCalls {
   // crate::pipeline::prepare_host (unset: pipeline::prepare_host).
   void (*prepare_host)() = nullptr;
-  // crate::pix::load, pix::capturing, pix::mark_attached (unset: nothing, false, nothing).
+  // crate::pix::load, pix::capturing, pix::mark_attached (unset: pix_module.h's).
   void (*pix_load)() = nullptr;
   bool (*pix_capturing)() = nullptr;
   void (*pix_mark_attached)() = nullptr;
@@ -90,8 +91,11 @@ struct CreateCalls {
   // CreateDXGIFactory2::<IDXGIFactory4>(0); its EnumAdapterByLuid::<IDXGIAdapter3>.
   i32 (*factory4)(void** out) = nullptr;
   i32 (*adapter_by_luid)(void* factory, Luid luid, void** out) = nullptr;
+  // Told the host's adapter once it is found (an IDXGIAdapter3; null: none), before the identity: emit's
+  // set_host_nvidia. Unset: nothing.
+  void (*adapter_found)(void* adapter) = nullptr;
   // host.rs's windows_pipeline_identity (null: none) and pipeline::blobs' set_windows_identity (null: None); unset:
-  // none and nothing until pipeline/blobs' identity is ported.
+  // none and nothing (switch_create_hooks_win.cpp fills them).
   WindowsIdentity* (*pipeline_identity)(void* adapter, bool pix) = nullptr;
   void (*set_windows_identity)(WindowsIdentity* identity) = nullptr;
   // What host() runs on a device made: require_shader_caps(device, on_wine()) and require_ray_queries(device,
@@ -117,6 +121,13 @@ struct Locked {
 struct UploadBuffer {
   ID3D12Resource* buffer = nullptr;
   u8* data = nullptr;
+};
+// A buffer and its mapping (Host::shared_scratch, shared_buffer, card_mapped_buffer(_as)).
+using MappedBuffer = UploadBuffer;
+// A buffer over a heap of its own and the heap (Host::uav_buffer_in_heap; the caller's references).
+struct HeapBuffer {
+  ID3D12Resource* buffer = nullptr;
+  ID3D12Heap* heap = nullptr;
 };
 
 // The host GPU (host.rs's struct Host). Made by create(); its destructor releases its objects in the Rust's field
@@ -189,6 +200,38 @@ struct Host {
   // A buffer in the upload heap, mapped for writing, counted in `pool` (nullopt: none; said).
   [[nodiscard]] std::optional<UploadBuffer> upload_buffer(
       hostmem::Pool pool, u64 size, const std::source_location& caller = std::source_location::current());
+  // (host_shared.cpp.) A buffer in system memory the CPU maps (write-back) and shaders read and write, in the
+  // common state, counted in `pool`, for a taker that writes every byte it later reads: a piece of a heap of
+  // ours, not zeroed, else shared_buffer's (nullopt: none).
+  [[nodiscard]] std::optional<MappedBuffer> shared_scratch(
+      hostmem::Pool pool, u64 size, const std::source_location& caller = std::source_location::current());
+  // A committed (so zeroed) buffer in system memory the CPU maps and shaders read and write (nullopt: none;
+  // said).
+  [[nodiscard]] std::optional<MappedBuffer> shared_buffer(
+      hostmem::Pool pool, u64 size, const std::source_location& caller = std::source_location::current());
+  // A buffer in the card's memory the CPU maps (write-combined: write it, do not read it) and shaders read, in
+  // the common state, counted in `pool`: D3D12's GPU_UPLOAD heaps where the device has them, else NVAPI
+  // CPU-visible video memory where asked for and over 256 MiB (the way asked once; nullopt: neither, or none
+  // made, said). _as with `uav`: shaders may also write it.
+  [[nodiscard]] std::optional<MappedBuffer> card_mapped_buffer(hostmem::Pool pool, u64 size);
+  [[nodiscard]] std::optional<MappedBuffer> card_mapped_buffer_as(hostmem::Pool pool, u64 size, bool uav);
+  // (host_card.cpp; the caller's references.) A buffer in the card's memory shaders may write (unordered
+  // access) and indirect execution may read, committed in the common state, counted in `pool` (null: none;
+  // said where D3D12 failed).
+  [[nodiscard]] ID3D12Resource* uav_buffer(
+      hostmem::Pool pool, u64 size, const std::source_location& caller = std::source_location::current());
+  // Title memory synchronized with enhanced barriers, made through ID3D12Device10 in the undefined layout:
+  // placed at `offset` of `heap`, or (heap null) committed and counted in the copies' pool (null: none, also
+  // where the device is no ID3D12Device10).
+  [[nodiscard]] ID3D12Resource* owned_title_buffer(u64 size, ID3D12Heap* heap, u64 offset);
+  // A buffer as uav_buffer's of `size` bytes placed at byte `lead` of a heap of its own in the card's memory,
+  // `lead + size` bytes (saturating), with the heap, counted in `pool`; zeroed, as the heap is new.
+  [[nodiscard]] std::optional<HeapBuffer> uav_buffer_in_heap(
+      hostmem::Pool pool, u64 size, u64 lead,
+      const std::source_location& caller = std::source_location::current());
+  // A buffer as uav_buffer's of `size` bytes placed at byte `from` of `heap` (uav_buffer_in_heap's): it shows
+  // the heap's bytes from `from` on (null: none; said).
+  [[nodiscard]] ID3D12Resource* uav_buffer_from(ID3D12Heap* heap, u64 from, u64 size);
 
   Host() = default;
   Host(const Host&) = delete;
@@ -218,6 +261,12 @@ struct HostCell {
 // host_video_memory; texheap's host_device; draw's host_present, host_depth_bounds. Every other entry of those
 // tables is kept. Nothing of the running program calls it yet (host-21's install will).
 void fill_host_hooks();
+
+// Fills shadow's LookupHooks shared_buffer, uav_buffer, uav_buffer_in_heap, owned_title_buffer, card_mapped_buffer,
+// name, gpu_address, host_present and CopyHooks shape, buffer_from from the Host (host_hooks.cpp; shadow.rs's calls into host.rs:
+// the copies' pool, the fed heap's for a heap of its own, card-mapped buffers shaders may write). Every other entry
+// of those tables is kept. Nothing of the running program calls it yet (host-21's install will).
+void fill_buffer_hooks();
 
 namespace detail {
 // Empties the cell, giving back its host (tests and the refdiff; the Rust's OnceLock is never emptied).

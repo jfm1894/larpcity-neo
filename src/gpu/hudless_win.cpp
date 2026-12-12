@@ -162,6 +162,7 @@ ID3D12Resource* hudless_texture(ID3D12Resource* target, u64 id) {
 }  // namespace
 
 void set_hudless_hooks(const HudlessHooks& hooks) noexcept { g_hooks = hooks; }
+HudlessHooks hudless_hooks() noexcept { return g_hooks; }
 
 bool wanted() {
   if (!g_checked.load(std::memory_order_relaxed)) {

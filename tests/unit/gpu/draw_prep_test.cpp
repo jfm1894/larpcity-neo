@@ -69,6 +69,7 @@ TEST(gpu_draw_host_words) {
   s.quad_bits = 0xa5;
   s.graphics = {dr::RootTable{0x1000}, dr::RootConstants{{1, 2}}};
   CK(s.host_word(false, em::shader::kUserGroupBase, 0, 0, nullptr) == 0);
+  CK(s.host_word(false, em::shader::kUserZero, 0, 0, nullptr) == 0);
   CK(s.host_word(false, em::shader::kUserQuadMask, 0, 0, nullptr) == 0xa5);
   const dr::MemoryReady ready{0, 0, 77};
   CK(s.host_word(false, em::shader::kUserMemoryBase, 0, 0, &ready) == 77);

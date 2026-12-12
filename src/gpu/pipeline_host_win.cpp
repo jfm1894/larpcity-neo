@@ -18,11 +18,24 @@
 #include "larp/core/log.h"
 #include "larp/core/prof.h"
 #include "larp/gpu/pipeline_parts.h"
+#include "larp/gpu/mesh_pair.h"
 #include "larp/gpu/pipeline_state.h"
 #include "larp/gpu/root.h"
 #include "larp/gpu/shader_cache.h"
+#include "larp/shader/emit/emit.h"
 
 namespace larp::gpu::pipeline {
+
+static bool tabled_uav(u8 slot, bool (*positions)(u8)) {
+  return !(slot == kSlotFaults || slot == kSlotRtCounts || (positions && positions(slot)));
+}
+
+usize root_dwords(const HostShader& t, bool (*positions)(u8)) {
+  usize total = t.user_data_dwords() + 2 * (t.root_cbvs.size() + t.table_cbvs.size());
+  for (u8 slot : t.root_srvs) total += slot == kSlotTables ? 1u : 2u;
+  for (u8 slot : t.root_uavs) total += tabled_uav(slot, positions) ? 1u : 2u;
+  return total;
+}
 
 Plan Plan::of(const Translated& t) {
   using shader::RootType;
@@ -41,6 +54,7 @@ Plan Plan::of(const Translated& t) {
   for (const UserData& u : host.user_data)
     if (u.root == RootType::Table) slots.push_back(u.slot);
   for (const shader::UsedResource& u : plan.table_used) slots.push_back(u.slot);
+  for (const auto& v : host.table_cbvs) slots.push_back(v.slot);
   std::ranges::sort(slots);
   slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
   for (const u8 slot : slots) {
@@ -76,7 +90,7 @@ Plan Plan::of(const Translated& t) {
     plan.tables.push_back(std::move(table));
   }
   const auto reads = [&](u8 slot) { return std::ranges::find(host.root_srvs, slot) != host.root_srvs.end(); };
-  plan.lists = reads(kSlotTables);
+  plan.lists = reads(kSlotTables) || !host.table_cbvs.empty();
   plan.memory = reads(kSlotMemory);
   plan.structures = std::ranges::any_of(host.root_srvs, is_rtas_slot);
   return plan;
@@ -348,7 +362,7 @@ const char* truth(bool v) { return v ? "true" : "false"; }
 
 }  // namespace
 
-const Translated& Stage::translated() const { return *translation(*shader, quad); }
+const Translated& Stage::translated() const { return limited ? *limited : *translation(*shader, quad); }
 
 // A root signature shared by every host pipeline whose serialized root
 // signature is the same: many title pipelines translate to the same few, and
@@ -478,6 +492,36 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
     if (translation(*s.shader, s.quad) == nullptr) return nullptr;
   if (device == nullptr) return nullptr;
 
+  // Count both stages, including padding of user data to rows. Re-emitting
+  // one fewer view may restore a table SRV, so recount the actual interface.
+  // Limited variants never enter the shared shader cache.
+  std::vector<Stage> selected;
+  for (const Source& source : stages) {
+    Stage& stage = selected.emplace_back();
+    stage.shader = source.shader;
+    stage.quad = source.quad;
+  }
+  const auto cost = [&] {
+    usize total = 0;
+    for (const Stage& stage : selected) total += root_dwords(stage.translated().host, hooks.rt_is_positions_slot);
+    return total;
+  };
+  while (cost() > 64) {
+    auto& stage = *std::ranges::max_element(selected, {}, [](const Stage& s) {
+      return s.translated().host.table_cbvs.size();
+    });
+    const auto& current = stage.translated();
+    const u32 n = static_cast<u32>(current.host.table_cbvs.size());
+    if (!n) return refuse("root signature exceeds 64 DWORDs", shaders);
+    const auto emit = stage.quad ? translator.translate_quad_masked : translator.translate;
+    if (!emit) return nullptr;
+    auto host = shader::emit::with_table_cbv_limit(n - 1, [&] { return emit(stage.shader->container()); });
+    if (!host || host->table_cbvs.size() >= n) return refuse("cannot reduce table CBV count", shaders);
+    auto limited = std::make_shared<Translated>(current);
+    limited->host = std::move(*host);
+    stage.limited = std::move(limited);
+  }
+
   // The root signature the translated shaders' bindings define.
   std::vector<D3D12_ROOT_PARAMETER1> params;
   // The ranges table parameters point at, alive until the root signature is made.
@@ -487,16 +531,14 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
   std::vector<u8> places;
   auto out = std::make_unique<HostPipeline>();
   for (const Source& source : stages) {
-    const Translated& translated = *translation(*source.shader, source.quad);
+    Stage& stage = selected[out->stages.size()];
+    const Translated& translated = stage.translated();
     const HostShader& t = translated.host;
-    Stage stage;
-    stage.shader = source.shader;
     const auto hash = detail::hex_u64(source.shader->hash);
     stage.walks_listed = !std::ranges::any_of(t.root_srvs, is_rtas_slot) && hash.has_value() &&
                          translator.sites_listed != nullptr && translator.sites_listed(*hash);
     stage.heap_structures =
         hooks.replace_heap_structures != nullptr && hooks.replace_heap_structures(source.shader->hash);
-    stage.quad = source.quad;
     stage.plan = Plan::of(translated);
     const u32 dwords = t.user_data_dwords();
     if (dwords > 0) {
@@ -505,6 +547,14 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
       p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
       p.Constants = {0, kUserDataSpace, dwords};
       p.ShaderVisibility = source.visibility;
+      params.push_back(p);
+    }
+    for (u32 k = 0; k < t.table_cbvs.size(); ++k) {
+      D3D12_ROOT_PARAMETER1 p{};
+      p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+      p.Descriptor = {k, shader::resource::kTableCbvSpace, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+      p.ShaderVisibility = source.visibility;
+      stage.table_cbvs.push_back(static_cast<u32>(params.size()));
       params.push_back(p);
     }
     struct Views {
@@ -524,10 +574,8 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
         // constant views, at their bytes in the host copy, and ours (the
         // tables of strides and of raw view shifts, the directory of title
         // memory by address and its fault notes, ray tracing's).
-        const bool tabled =
-            uav ? !(slot == kSlotFaults || slot == kSlotRtCounts ||
-                    (hooks.rt_is_positions_slot != nullptr && hooks.rt_is_positions_slot(slot)))
-                : (views.kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == kSlotTables);
+        const bool tabled = uav ? tabled_uav(slot, hooks.rt_is_positions_slot)
+                                : (views.kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == kSlotTables);
         D3D12_ROOT_PARAMETER1 p{};
         p.ShaderVisibility = source.visibility;
         if (tabled) {
@@ -585,9 +633,8 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
   ID3D12RootSignature* const root = out->root;
   const auto code = [&](usize i) -> D3D12_SHADER_BYTECODE {
     if (i >= stages.size()) return {};
-    const Translated* const t = translation(*stages[i].shader, stages[i].quad);
-    if (t == nullptr) return {};
-    return {t->host.dxil.data(), t->host.dxil.size()};
+    const auto& bytes = out->stages[i].translated().host.dxil;
+    return {bytes.data(), bytes.size()};
   };
   // The bytes of shader code (none for an absent stage).
   const auto code_bytes = [&](usize i) -> std::span<const u8> {
@@ -646,6 +693,33 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
   out->sample_mask = g->sample_mask;
   out->quad_stage = quad_stage != nullptr;
   if (mesh != nullptr) {
+    // Read prelinked code only for this exact pair. No extra translation
+    // on first draw. A missing file or a device refusal uses both originals.
+    static const auto folder = detail::env("LARP_MESH_LINK_DIR");
+    if (folder && !folder->empty() && !quad && out->stages.size() == 2 &&
+        !out->stages[0].limited && !out->stages[1].limited &&
+        !out->stages[0].translated().replaced && !out->stages[1].translated().replaced) {
+      const auto id = mesh_pair::identity(code_bytes(0), code_bytes(1));
+      if (auto file = MappedFile::open_read(Path(*folder) / mesh_pair::filename(id))) {
+        if (const auto pair = mesh_pair::decode(file->bytes(), id)) {
+          const auto& [ms, ps] = *pair;
+          const auto key = blobs::name("mesh triangles", root_blob, *pair, state);
+          ID3D12PipelineState* specialized = nullptr;
+          const auto hr = mesh_pipeline(device, root, {ms.data(), ms.size()}, {ps.data(), ps.size()},
+                                        *g, sample_mask, depth_bounds, key, &specialized);
+          if (hr >= 0 && specialized != nullptr) {
+            out->pso = specialized;
+            name_host(out->pso, shaders);
+            out->mesh = true;
+            LARP_LOG(Trace, "gpu", "linked mesh pipeline made", log_arg("shaders", shaders_text));
+            return out;
+          }
+          if (specialized != nullptr) specialized->Release();
+          if (blobs::passed_over()) return nullptr;
+          LARP_LOG(Warn, "gpu", "linked mesh pipeline refused, retrying original", log_arg("shaders", shaders_text));
+        }
+      }
+    }
     // "triangles": the stream names its topology (mesh_pipeline).
     const std::array<std::span<const u8>, 2> codes = {code_bytes(0), code_bytes(1)};
     const std::string name = blobs::name("mesh triangles", root_blob, codes, state);
@@ -672,9 +746,8 @@ std::unique_ptr<HostPipeline> HostPipeline::make(std::span<const std::shared_ptr
   // `draw` does for rectangles.
   std::optional<std::vector<u8>> rect_gs;
   if (static_cast<i32>(g->topology) == kRectangles) {
-    const Translated* const ps = stages.size() > 1 ? translation(*stages[1].shader, stages[1].quad) : nullptr;
-    const Translated* const vs = stages[0].shader->translated();
-    if (vs == nullptr) return nullptr;
+    const Translated* const ps = stages.size() > 1 ? &out->stages[1].translated() : nullptr;
+    const Translated* const vs = &out->stages[0].translated();
     const std::span<const u8> ps_code = ps != nullptr ? std::span<const u8>(ps->host.dxil) : std::span<const u8>();
     auto gs = translator.rect_list_gs != nullptr
                   ? translator.rect_list_gs(vs->host.dxil, ps != nullptr ? &ps_code : nullptr)

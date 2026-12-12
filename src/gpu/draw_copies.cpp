@@ -14,11 +14,16 @@
 #include "larp/gpu/descriptor_host.h"
 #include "larp/gpu/descriptor_stage.h"
 #include "larp/gpu/draw.h"
+#include "larp/gpu/draw_bind.h"
+#include "larp/gpu/host_list.h"
+#include "larp/shader/emit/shader.h"
 #include "larp/gpu/frame.h"
 #include "larp/gpu/heapfeed.h"
 #include "larp/gpu/regions.h"
 #include "larp/gpu/shadow_copy.h"
 #include "larp/gpu/shadow_table.h"
+
+#include <d3d12.h>
 
 namespace larp::gpu::draw {
 
@@ -315,6 +320,38 @@ std::optional<u64> root_view(const HostList* list, Memo& memo, u64 address, u64 
   if (!scratch) return std::nullopt;
   defer_fill(list, scratch->second, address, static_cast<usize>(len), StepFrom::FillRoot);
   return scratch->first;
+}
+
+std::optional<TableRoot> root_view(const HostList* list, u32 word, const TableConstants& source,
+                                   const shader::resource::TableCbv& view) {
+  if (!source.size) {
+    const auto zeros = draw_hooks().shadow_zeros ? draw_hooks().shadow_zeros() : std::nullopt;
+    if (!zeros) return std::nullopt;
+    return TableRoot{*zeros, 0};
+  }
+  ID3D12Resource* buffer = static_cast<ID3D12Resource*>(source.buffer.get());
+  u64 offset = source.offset;
+  std::optional<heapfeed::CardBuffer> card;
+  if (word & shader::emit::shader::kConstantsInHeap) {
+    card = heapfeed::card_buffer();
+    if (!card) return std::nullopt;
+    buffer = card->buffer.get();
+    offset = u64{word & 0x0fff'ffffu} << 4;
+  }
+  if (!buffer) return std::nullopt;
+  const u64 width = buffer->GetDesc().Width;
+  const u64 end = card ? std::min(width, card->len) : width;
+  if (offset >= end) return std::nullopt;
+  const u64 room = end - offset;
+  const u64 gpu = buffer->GetGPUVirtualAddress() + offset;
+  if (const auto direct = direct_table_root(gpu, room, source.size, view)) return direct;
+
+  // Copy complete fetched rows, padding everything after num_records.
+  const u64 bytes = view.computed ? shader::resource::kTableCbvBytes : (view.end + 15u) & ~15u;
+  const u64 valid = std::min({u64{source.size}, room, bytes});
+  const auto copy = list->padded_constants(buffer, offset, valid, bytes);
+  if (!copy) return std::nullopt;
+  return TableRoot{*copy, 0};
 }
 
 u32 bias_in(const shadow::Shadow& copy, u64 address) {

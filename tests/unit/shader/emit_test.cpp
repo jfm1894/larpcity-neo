@@ -157,6 +157,24 @@ TEST(emit_pairs) {
   CHECK(bc::effect(f) == bc::Effect::Writes);
 }
 
+TEST(emit_container_sdk_layout) {
+  // A scalar followed by a triple sharing row 0, in declaration order.
+  const std::array<ct::SigElement, 2> fields{{
+      {"TEXCOORD", 4, 0, 9, 2, 0, 3, 1, 1},
+      {"TEXCOORD", 1, 0, 9, 2, 0, 0, 3, 7},
+  }};
+  const auto sig = ct::signature(fields, true, true);
+  REQUIRE(sig.size() >= 72);
+  CHECK(sig[16] == 4 && sig[32] == 8 && sig[48] == 1 && sig[64] == 7);
+  ct::Psv p{};
+  p.inputs = fields;
+  const auto bytes = ct::psv(p, true);
+  // Runtime info, no bindings, 20 bytes of strings, two indices.
+  REQUIRE(bytes.size() == 128);
+  CHECK(bytes[56] == 20 && bytes[61] == 'T' && bytes[70] == 'T');
+  CHECK(bytes[96] == 1 && bytes[112] == 10);
+}
+
 TEST(emit_container_empty) {
   std::array<char, 32> hex{};
   // The Rust's bytes (refdiff-rs `emit container`).

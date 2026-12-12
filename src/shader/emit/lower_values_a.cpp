@@ -4,6 +4,7 @@
 #include <algorithm>  // (before lower_impl.h, whose Walked sorts)
 
 #include "lower_impl.h"
+#include "larp/shader/emit/compact_half.h"
 
 #include <bit>
 
@@ -175,6 +176,9 @@ V Lower::binary(u32 op, V a, V b) { return s_.op(cur_, "binary.f32", Attr::ReadN
 V Lower::max_min(bool max, V a, V b) {
   const usize c = cur_;
   const V r = binary(max ? 35 : 36, a, b);
+  // tools/minmax_probe checks both zero orders through both paths.
+  // DXIL alone makes no such guarantee on other hosts.
+  if (x_.options.fast_minmax && host_nvidia()) return r;
   const V ia = as_int(a);
   const V ib = as_int(b);
   V either = s_.m.bin(c, Bin::Or, ia, ib);
@@ -190,6 +194,119 @@ V Lower::max_min(bool max, V a, V b) {
 }
 
 V Lower::fmad(V a, V b, V c) { return s_.op(cur_, "tertiary.f32", Attr::ReadNone, s_.t.f32, 46, {a, b, c}); }
+
+// Whether a rounding to a whole number (kRcpQuantizers) reads the reciprocal `inst`
+// writes after at most kRcpQuantDepth float multiplies or adds (kRcpCarriers);
+// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+// rcp_rounded's cost in every shader. (Neo patch upstream/0101.)
+// shortcut: not followed, so left one ULP off where the host is: float compares
+// (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+// clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+// select with a modifier on either input.
+// (The Rust's HashMap of best depths is a map here: the answer does not depend on the
+// order, a value is walked again only at a smaller depth.)
+bool Lower::rcp_quantized(const ir::Inst& inst) {
+  const ir::Program& p = x_.p;
+  const Readers& r = readers_;
+  std::map<ir::Value, u32> best;
+  std::vector<std::pair<ir::Value, u32>> work;
+  for (const auto& wr : inst.writes) {
+    if (wr.first.is_v()) work.emplace_back(wr.second, 0);
+  }
+  const auto listed = [](std::string_view name, std::span<const std::string_view> list) {
+    return std::find(list.begin(), list.end(), name) != list.end();
+  };
+  while (!work.empty()) {
+    const auto [val, depth] = work.back();
+    work.pop_back();
+    if (const auto at = best.find(val); at != best.end() && at->second <= depth) continue;
+    best.insert_or_assign(val, depth);
+    if (const auto phis = r.phis.find(val); phis != r.phis.end()) {
+      for (const ir::Value phi : phis->second) work.emplace_back(phi, depth);
+    }
+    const auto insts = r.insts.find(val);
+    if (insts == r.insts.end()) continue;
+    for (const auto& [b, i] : insts->second) {
+      const ir::Inst& u = p.blocks[b].insts[i];
+      const std::vector<ir::Reg> operands = ir::operand_reads(p, u);
+      std::vector<ir::Reg> regs;
+      for (const auto& rd : u.reads) {
+        if (rd.second == val && std::find(operands.begin(), operands.end(), rd.first) != operands.end()) {
+          regs.push_back(rd.first);
+        }
+      }
+      if (regs.empty()) continue;
+      if (listed(u.name(), kRcpQuantizers)) return true;
+      u32 next = 0;
+      if (is_type_neutral_passthrough(u, regs)) {
+        next = depth;
+      } else if (listed(u.name(), kRcpCarriers) && depth < kRcpQuantDepth) {
+        next = depth + 1;
+      } else {
+        continue;
+      }
+      for (const auto& [wr, w] : u.writes) {
+        if (wr.is_v() || wr.is_s()) work.emplace_back(w, next);
+      }
+    }
+  }
+  return false;
+}
+
+// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+// to nearest (lower.rs `rcp_rounded`, which says how). `a` outside exponents 1..=251
+// keeps the quotient as it is. (Neo patch upstream/0101.)
+V Lower::rcp_rounded(V a, V r) {
+  const usize c = cur_;
+  const auto k = [&](u32 v) { return s_.m.i32_const(v); };
+  const V ab = as_int(a);
+  const V r0 = as_int(r);
+  const V frac = k(0x7F'FFFF);
+  const V hidden = k(0x80'0000);
+  const V zero = k(0);
+  const V one = k(1);
+  const V k23 = k(23);
+  const V k255 = k(255);
+  V ma = s_.m.bin(c, Bin::And, ab, frac);
+  ma = s_.m.bin(c, Bin::Or, ma, hidden);
+  V e = s_.m.bin(c, Bin::LShr, ab, k23);
+  e = s_.m.bin(c, Bin::And, e, k255);
+  const V e1 = s_.m.bin(c, Bin::Sub, e, one);
+  const V top = k(kRcpExpMax - 1);
+  const V normal = s_.m.cmp(c, pred::kIule, e1, top);
+  V mr = s_.m.bin(c, Bin::And, r0, frac);
+  mr = s_.m.bin(c, Bin::Or, mr, hidden);
+  V d = s_.m.bin(c, Bin::Mul, ma, mr);
+  // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+  const V abs = k(0x7FFF'FFFF);
+  const V exp = k(0x7F80'0000);
+  V inv = s_.m.bin(c, Bin::And, r0, abs);
+  inv = as_float(inv);
+  V scale = s_.m.bin(c, Bin::And, ab, exp);
+  scale = as_float(scale);
+  inv = s_.m.bin(c, Bin::Mul, inv, scale);
+  const V ulp = s_.m.f32_const(0x3400'0000);
+  inv = s_.m.bin(c, Bin::Mul, inv, ulp);
+  const V df = s_.m.cast(c, Cast::SiToFp, d, s_.t.f32);
+  V off = s_.m.bin(c, Bin::Mul, df, inv);
+  off = unary(26, off);
+  off = s_.m.cast(c, Cast::FpToSi, off, s_.t.i32);
+  V rb = s_.m.bin(c, Bin::Sub, r0, off);
+  mr = s_.m.bin(c, Bin::And, rb, frac);
+  mr = s_.m.bin(c, Bin::Or, mr, hidden);
+  d = s_.m.bin(c, Bin::Mul, ma, mr);
+  const V d2 = s_.m.bin(c, Bin::Shl, d, one);
+  const V nma = s_.m.bin(c, Bin::Sub, zero, ma);
+  const V high = s_.m.cmp(c, pred::kSgt, d2, ma);
+  const V down = s_.m.select(c, high, one, zero);
+  rb = s_.m.bin(c, Bin::Sub, rb, down);
+  const V low = s_.m.cmp(c, pred::kSlt, d2, nma);
+  const V up = s_.m.select(c, low, one, zero);
+  rb = s_.m.bin(c, Bin::Add, rb, up);
+  rb = s_.m.select(c, normal, rb, r0);
+  return as_float(rb);
+}
 
 // `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
 // rounded as MODE's field for them says at this point (`round16`), toward zero
@@ -214,6 +331,33 @@ V Lower::f16_bits(V f, bool rtz) {
   const usize c = cur_;
   const V x = as_int(f);
   const auto k = [&](u32 v) { return s_.m.i32_const(v); };
+  // On the tested NVIDIA device the native cast rounds to nearest
+  // even, while the legacy conversion rounds toward zero. Keep all
+  // intermediate arithmetic in f32. Preserve NaN sign and payload
+  // explicitly since neither hardware path promises those bits.
+  if (x_.options.convert_half && x_.options.supports_f16 && host_nvidia()) {
+    auto& m = s_.m;
+    V converted;
+    if (rtz) {
+      converted = s_.op(c, "legacyF32ToF16", Attr::ReadNone, s_.t.i32, 130, {f});
+    } else {
+      s_.flags |= flags::kNative16;
+      const V half = m.cast(c, Cast::FpTrunc, f, m.half_ty());
+      const V bits = m.cast(c, Cast::Bitcast, half, m.int_ty(16));
+      converted = m.cast(c, Cast::ZExt, bits, s_.t.i32);
+    }
+    const V mag = m.bin(c, Bin::And, x, k(0x7fff'ffff));
+    const V nan = m.cmp(c, pred::kIugt, mag, k(0x7f80'0000));
+    const V sign = m.bin(c, Bin::And, m.bin(c, Bin::LShr, x, k(16)), k(0x8000));
+    const V payload = m.bin(c, Bin::And, m.bin(c, Bin::LShr, x, k(13)), k(0x3ff));
+    const V quiet = m.bin(c, Bin::Or, m.bin(c, Bin::Or, sign, payload), k(0x7e00));
+    return m.select(c, nan, quiet, converted);
+  }
+  if (x_.options.compact_half) {
+    return compact_half_bits(x, rtz, k,
+        [&](Bin op, V a, V b) { return s_.m.bin(c, op, a, b); },
+        [&](V a, V b, V yes, V no) { return s_.m.select(c, s_.m.cmp(c, pred::kIugt, a, b), yes, no); });
+  }
   const V k13 = k(13);
   const V k16 = k(16);
   const V k31 = k(31);

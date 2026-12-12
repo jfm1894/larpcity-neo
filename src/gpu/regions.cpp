@@ -624,6 +624,11 @@ void set_regions_hooks(const RegionsHooks& hooks) noexcept {
   g_hooks = hooks;
 }
 
+RegionsHooks regions_hooks() noexcept {
+  const std::lock_guard guard(g_hooks_lock);
+  return g_hooks;
+}
+
 void mapped_pages_from(MappedPages pages) noexcept {
   MappedPages none = nullptr;
   g_mapped_pages.compare_exchange_strong(none, pages, std::memory_order_acq_rel);

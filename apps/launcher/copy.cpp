@@ -7,14 +7,15 @@
 
 namespace larp::launcher {
 
-CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache) {
+CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache, bool replace_data) {
   CopyPlan plan;
   if (facts.same_folder) {
     plan.error = "That is this folder: name the regular Larp folder.";
     return plan;
   }
   if (!facts.has_program) {
-    plan.error = "That is no Larp folder (no bin\\larp.exe in it).";
+    plan.error = "That is no Larp folder: there is no bin\\larp.exe in it, above it or in the folders in it. Choose "
+                 "the regular Larp folder itself, the one with bin, cache and data in it.";
     return plan;
   }
   if (cache_reusable && with_cache) {
@@ -28,13 +29,18 @@ CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache)
     }
   }
   plan.game_dir = facts.has_game_dir;
-  plan.data = facts.has_data && facts.here_data_empty;
+  plan.data = facts.has_data && (facts.here_data_empty || replace_data);
+  plan.data_replaces = plan.data && !facts.here_data_empty;
   plan.controls = facts.has_controls && !facts.here_has_controls;
 
   if (plan.game_dir) plan.lines.emplace_back("game-dir.txt (where your game is)");
-  if (plan.data) plan.lines.emplace_back("data\\ (saves and settings.ini)");
+  if (plan.data_replaces)
+    plan.lines.emplace_back("data\\ (saves and settings.ini), in place of this folder's: its own data\\ is kept as "
+                            "data-before-copy\\");
+  else if (plan.data) plan.lines.emplace_back("data\\ (saves and settings.ini)");
   else if (facts.has_data)
-    plan.lines.emplace_back("data\\ NOT copied: this folder already has data (its own saves are kept)");
+    plan.lines.emplace_back("data\\ NOT copied: this folder already has data (its own saves are kept; tick "
+                            "\"Replace\" below to copy the Larp folder's in their place)");
   for (const std::string& part : plan.cache_parts)
     plan.lines.push_back(std::format("cache\\{} (only the files this folder lacks)", part));
   if (!plan.cache_parts.empty()) plan.lines.push_back(std::format("cache to copy: {}", size_text(plan.cache_bytes)));
@@ -51,6 +57,16 @@ CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache)
                              size_text(plan.cache_bytes), size_text(facts.here_free_bytes));
   }
   return plan;
+}
+
+Path copy_source_of(const Path& picked, const Path& here) {
+  return find_folder_with(picked, Path(L"bin") / L"larp.exe", 1, here).value_or(picked);
+}
+
+Path kept_data_folder(const Path& here) {
+  Path kept = here / L"data-before-copy";
+  for (int n = 2; is_folder(kept) || is_file(kept); ++n) kept = here / std::format(L"data-before-copy-{}", n);
+  return kept;
 }
 
 bool cache_reusable_of(std::string_view copy_from_larp_ps1) noexcept {
@@ -140,6 +156,16 @@ Result<void> run_copy(const CopyPlan& plan, const Path& regular, const Path& her
     said("game-dir.txt copied");
   }
   if (plan.data) {
+    if (plan.data_replaces && !is_empty_folder(here / L"data")) {
+      const Path kept = kept_data_folder(here);
+      if (MoveFileExW((here / L"data").c_str(), kept.c_str(), 0) == 0) {
+        const DWORD error = GetLastError();
+        return fail(std::format("this folder's data\\ could not be renamed to {} (Windows error {}); nothing of it "
+                                "was changed. Is the game still running?",
+                                utf8(kept.filename()), error));
+      }
+      said(std::format("this folder's data\\ kept as {}\\", utf8(kept.filename())));
+    }
     if (Result<void> done = copy_tree(regular / L"data", here / L"data", false); !done) return done;
     said("data\\ copied (saves, settings.ini)");
   }

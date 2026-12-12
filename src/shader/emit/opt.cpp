@@ -60,6 +60,7 @@
 
 #include "larp/shader/emit/bitcode.h"
 #include "larp/shader/emit/emit.h"
+#include "larp/shader/emit/mesh_link.h"
 #if __has_include("larp/shader/emit/shader.h")
 #include "larp/shader/emit/shader.h"
 #define LARP_OPT_HAS_SHADER_H 1
@@ -1238,9 +1239,10 @@ struct Optimiser {
   [[nodiscard]] Usage usage() const {
     Usage u;
     const std::vector<bool> live_blocks = reached();
-    const auto wide = [&](Ty ty) {
+    const auto use_type = [&](Ty ty) {
       const TypeDef& d = at(m.types_, ty.id);
-      return d.kind == TypeDef::Int && d.n == 64;
+      u.int64 |= d.kind == TypeDef::Int && d.n == 64;
+      u.native16 |= d.kind == TypeDef::Half || (d.kind == TypeDef::Int && d.n == 16);
     };
     std::vector<UsageCall> call_kind;
     call_kind.reserve(m.funcs_.size());
@@ -1280,8 +1282,8 @@ struct Optimiser {
       const Block& blk = m.blocks_[b];
       const auto visit = [&](u32 i) {
         const Inst& inst = at(m.insts_, i);
-        u.int64 |= wide(inst.ty);
-        for_each_operand(inst.op, [&](V v) { u.int64 |= wide(type_of(v)); });
+        use_type(inst.ty);
+        for_each_operand(inst.op, [&](V v) { use_type(type_of(v)); });
         if (inst.op.kind != Op::Call) return;
         const std::vector<V>& args = inst.op.args;
         switch (at(call_kind, inst.op.code)) {
@@ -1388,6 +1390,36 @@ struct Optimiser {
       if (md.kind == MdDef::Value && md.value.kind == V::Func) md.value = V::func(at(to, md.value.index));
   }
 
+  bool remap(std::span<const u32> ids, bool pixel) {
+    // Only vertex stores may disappear. An actual read of an omitted
+    // input invalidates the whole specialization, even in a dead block.
+    for (auto& block : m.blocks_) {
+      usize kept = 0;
+      for (const auto index : block.body) {
+        auto& op = m.insts_[index].op;
+        if (op.kind == Op::Call) {
+          const auto name = short_name(m.funcs_[op.code].name);
+          const bool matches = pixel ? name.starts_with("loadInput.") || name.starts_with("attributeAtVertex.")
+                                     : name.starts_with("storeVertexOutput.");
+          if (matches) {
+            if (op.args.size() < 2) return false;
+            const auto old = int_k(op.args[1]);
+            if (!old || old->second >= ids.size()) return false;
+            const u32 next = ids[static_cast<usize>(old->second)];
+            if (next == kOmitted) {
+              if (pixel) return false;
+              continue;
+            }
+            op.args[1] = m.i32_const(next);
+          }
+        }
+        block.body[kept++] = index;
+      }
+      block.body.resize(kept);
+    }
+    return !m.failed();
+  }
+
   // Runs the clean-up passes named in `passes`.
   void optimise(u32 passes) {
     if ((passes & (kFold | kReuse | kFacts | kLoads | kFixed)) != 0) {
@@ -1403,6 +1435,10 @@ struct Optimiser {
     if ((passes & kDead) != 0) drop_dead();
   }
 };
+
+bool remap_signature(Module& m, std::span<const u32> ids, bool pixel) {
+  return !m.failed() && Optimiser{m}.remap(ids, pixel);
+}
 
 void Module::optimise(u32 passes) {
   if (failed_) return;

@@ -17,7 +17,10 @@
 // slot's list (transient layout 0-3) or a persistent table's (0-2), maybe
 // after a new fill (prior = made, made = false, as set_table), with random reads, through the state's lent list as
 // stage_lists does. After each: the result and the list (and the words its
-// chunk holds where it is made). Never two draws in one expression.
+// chunk holds where it is made). Neo patch 0008 (#3844; the Rust side is the PATCHED release draw.rs): a list
+// is also broken (a record, word or place gone or one record more) before a new fill, by a 13th move of the world
+// and in half the binds at the bound slot, so stands built from a list short of one are reached; the Rust's once!
+// is said " sb" every time, by short_before. Never two draws in one expression.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -303,6 +306,13 @@ struct SA {
     return dr::put_by(pa, st->list_views, heap_key, words);
   }
   static void add(u32 counter, u64 by) { g_said += std::format(" +{}:{}", counter, by); }
+  // Neo patch 0008's once! (the Rust side's stand-in says it every time, with its text).
+  static void short_before(usize entries, usize records, usize words, usize at, u32 count) {
+    g_said += std::format(
+        " sb{}/{}/{}/{}/{} descriptor tables: the list before is short of a record, a word or a place for some "
+        "entry; built whole (said once)",
+        entries, records, words, at, count);
+  }
 };
 
 std::pair<u32, std::vector<u32>> layout(Mix& m) {
@@ -328,9 +338,9 @@ shader::ResourceType kind_of(u32 n) {
 
 void dump(const dr::State& st, bool compute, dr::At at) {
   const dr::Built& b = dr::built_ref(st, compute, at);
-  std::string s = std::format(" m{} n{} c{}+{} o{} L{} p{} k{},{},{},{} e[", b.made ? 1 : 0, b.count, b.chunk, b.offset,
-                              b.owed, b.layout, b.prior ? 1 : 0, b.counts.moved, b.counts.buffers, b.counts.textures,
-                              b.counts.objects);
+  std::string s = std::format(" m{} n{} c{}+{} o{} L{} p{} k{},{},{},{} r{} e[", b.made ? 1 : 0, b.count, b.chunk,
+                              b.offset, b.owed, b.layout, b.prior ? 1 : 0, b.counts.moved, b.counts.buffers,
+                              b.counts.textures, b.counts.objects, b.records.size());
   for (const u32 e : b.entries) s += std::format("{:x},", e);
   s += "] w[";
   for (const u32 w : b.words) s += std::format("{:x},", w);
@@ -416,7 +426,7 @@ void one_case(Mix& m) {
   for (u32 b = 0; b < binds; ++b) {
     const u32 muts = m.below(4);
     for (u32 j = 0; j < muts; ++j) {
-      const u32 what = m.below(12);
+      const u32 what = m.below(13);
       g_said += std::format(" *{}", what);
       switch (what) {
         case 0: g.epoch += 1; break;
@@ -442,9 +452,39 @@ void one_case(Mix& m) {
           g.layouts[id] = layout(m);
           break;
         }
-        default: {
+        case 11: {
           const u32 bit = m.below(64);
           g.named ^= u64{1} << bit;
+          break;
+        }
+        default: {
+          // Neo patch 0008 (#3844): a list whose records, words or places
+          // came apart from its entries, then a new fill at its slot (so the
+          // next bind there builds from it or whole, never stands on it).
+          const bool c = m.below(2) == 1;
+          const u32 a = m.below(5);
+          dr::At ct{false, a};
+          if (a >= 3) {
+            const u32 i = m.below(3);
+            ct = dr::At{true, i};
+          }
+          const u32 how = m.below(4);
+          dr::Built& cb = *dr::built_mut(st, c, ct);
+          switch (how) {
+            case 0:
+              if (!cb.records.empty()) cb.records.pop_back();
+              break;
+            case 1: cb.records.emplace_back(std::nullopt); break;
+            case 2:
+              if (!cb.words.empty()) cb.words.pop_back();
+              break;
+            default:
+              if (!cb.at.empty()) cb.at.pop_back();
+              break;
+          }
+          cb.prior = cb.made;
+          cb.made = false;
+          g_said += std::format(" ~{}{}{}{}", c ? 'c' : 'g', ct.persistent ? 'p' : 's', ct.index, how);
           break;
         }
       }
@@ -499,6 +539,29 @@ void one_case(Mix& m) {
       dr::Built& pb = *dr::built_mut(st, compute, at);
       pb.prior = pb.made;
       pb.made = false;
+    }
+    // Neo patch 0008 (#3844): in half the binds the list at the slot, if made, has its records, words or places
+    // broken and a new fill marked, so this bind builds from it (where it may) or whole.
+    const u32 brk = m.below(8);
+    if (brk < 4) {
+      dr::Built& cb = *dr::built_mut(st, compute, at);
+      if (cb.made) {
+        switch (brk) {
+          case 0:
+            if (!cb.records.empty()) cb.records.pop_back();
+            break;
+          case 1: cb.records.emplace_back(std::nullopt); break;
+          case 2:
+            if (!cb.words.empty()) cb.words.pop_back();
+            break;
+          default:
+            if (!cb.at.empty()) cb.at.pop_back();
+            break;
+        }
+        cb.prior = true;
+        cb.made = false;
+        g_said += std::format(" ~{}", brk);
+      }
     }
     const dr::Reads reads{named, bitv, picks};
     std::unique_ptr<dr::Built> lent = st.lent ? std::move(st.lent) : std::make_unique<dr::Built>();

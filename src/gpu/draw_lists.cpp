@@ -4,6 +4,7 @@
 
 #include <d3d12.h>
 
+#include <format>
 #include <mutex>
 
 #include "larp/core/log.h"
@@ -98,6 +99,17 @@ struct StandReal {
     return draw::put(*state, list, heap_key, *host, words);
   }
   static void add(u32 counter, u64 by) { draw::add(counter, by); }
+  // Neo patch 0008 (upstream #3844): the list before is built whole; said
+  // once, as the Rust's once! (tracing's fields after the text).
+  static void short_before(usize entries, usize records, usize words, usize at, u32 count) {
+    static std::once_flag flag;
+    std::call_once(flag, [&] {
+      log_text(Level::Warn, kModule,
+               std::format("descriptor tables: the list before is short of a record, a word or a place for some "
+                           "entry; built whole (said once) entries={} records={} words={} at={} count={}",
+                           entries, records, words, at, count));
+    });
+  }
 };
 
 }  // namespace

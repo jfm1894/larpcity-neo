@@ -28,6 +28,7 @@ struct Shader {
   std::string hash = "h";
 };
 struct Host {
+  std::vector<shader::resource::TableCbv> table_cbvs;
   std::vector<gpu::UserData> user_data;
 };
 struct Translated {
@@ -47,6 +48,7 @@ struct Stage {
   std::shared_ptr<Shader> shader = std::make_shared<Shader>();
   std::optional<std::pair<u32, u32>> user_data;
   std::vector<std::pair<u8, u32>> root_cbvs, root_srvs, root_uavs;
+  std::vector<u32> table_cbvs;
   bool walks_listed = false;
   bool heap_structures = false;
   Plan plan;
@@ -145,12 +147,43 @@ struct Fake {
   bool root_srv_at(St&, const dr::HostList*, std::optional<u64>, u32, bool) { return true; }
   std::optional<u64> root_srv(St&, const dr::HostList*, u64, u64, bool) { return std::nullopt; }
   std::optional<u64> root_view(St&, const dr::HostList*, u64, u64) { return std::nullopt; }
+  std::optional<dr::TableRoot> table_root(St&, const dr::HostList*, bool, const shader::resource::TableCbv& view,
+                                         std::span<const std::pair<u8, u32>>) {
+    return dr::direct_table_root(0x1230, 128, 64, view);
+  }
   std::optional<u64> rt_pool() { return std::nullopt; }
   std::optional<u64> rt_counters() { return 0x44; }
   bool root_uav(St&, const dr::HostList*, std::optional<u64>, u32, bool, bool) { return true; }
 };
 
 }  // namespace
+
+TEST(draw_table_cbv_range_and_bias) {
+  const shader::resource::TableCbv fixed{3, 8, 64, 0};
+  const auto root = dr::direct_table_root(0x12f0, 128, 64, fixed);
+  REQUIRE(root.has_value());
+  CK(root->gpu == 0x1200 && root->bias == 15);
+  CK(!dr::direct_table_root(0x1204, 128, 64, fixed));
+  CK(!dr::direct_table_root(0x1200, 60, 64, fixed));
+  CK(!dr::direct_table_root(0x1200, 128, 60, fixed));
+  CK(!dr::direct_table_root(0x1200, 128, 0, fixed));
+  CK(!dr::direct_table_root(0x1210, 65536, 65536, {3, 8, 65524, 0}));
+  CK(dr::direct_table_root(0x1210, 65536, 65536, {3, 8, 65520, 0}));
+  CK(!dr::direct_table_root(0x1200, 65536, 64, {3, 8, 0, 1}));
+  CK(dr::direct_table_root(0x1200, 65536, 65536, {3, 8, 0, 1}));
+  Fake a;
+  St st;
+  Pipe p;
+  auto& s = p.stages.emplace_back();
+  s.user_data = std::pair<u32, u32>{4, 4};
+  s.t.host.table_cbvs.push_back(fixed);
+  s.table_cbvs.push_back(5);
+  s.t.host.user_data = {{1, 3, static_cast<RootType>(shader::resource::kUserTableBias), 8}};
+  CK(dr::bind_by(a, st, nullptr, p, true));
+  REQUIRE(st.sent.set_.size() == 1 && st.sent.constants_.size() == 1);
+  CK(st.sent.set_[0] == std::tuple<u32, dr::Arg, u64>{5, dr::Arg::Cbv, 0x1200});
+  CK(st.sent.constants_[0].second == std::vector<u32>{0, 3, 0, 0});
+}
 
 TEST(draw_bind_positions_slots) {
   CK(dr::is_positions_slot(254));

@@ -33,6 +33,21 @@
 
 namespace larp::shader::resource {
 
+// A fixed table descriptor promoted to b<index> in space 3. end is exclusive,
+// in bytes. computed counts loads whose offset is only known at run time.
+struct TableCbv {
+  u8 slot = 0;
+  u32 dword = 0;
+  u32 end = 0;
+  u32 computed = 0;
+  friend constexpr bool operator==(const TableCbv&, const TableCbv&) = default;
+};
+inline constexpr u32 kTableCbvSpace = 3;
+inline constexpr u32 kTableCbvLimit = 4;
+inline constexpr u32 kTableCbvBytes = 65536;
+// Other codes through 0x10a belong to the existing host words.
+inline constexpr u32 kUserTableBias = 0x10b;
+
 // An instruction: block and index in ir::Block::insts.
 using Site = std::pair<usize, usize>;
 

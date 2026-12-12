@@ -1826,8 +1826,10 @@ void HostHeap::note_buffer(u32 index, const View* v) const {
   std::lock_guard lock(buffers_mu_);
   bool was;
   if (stride) {
-    if (word != nullptr) word->fetch_or(bit, std::memory_order_relaxed);
-    buffers_.insert(index);
+    // The bit and `buffers_` change together, under buffers_mu_ only: a bit
+    // already set means the slot is in `buffers_` (no tree insert to find so).
+    const bool had = word != nullptr && (word->fetch_or(bit, std::memory_order_relaxed) & bit) != 0;
+    if (!had) buffers_.insert(index);
     was = true;
   } else {
     if (word != nullptr) word->fetch_and(~bit, std::memory_order_relaxed);

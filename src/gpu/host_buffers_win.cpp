@@ -13,6 +13,8 @@
 
 #include "larp/core/switch.h"
 #include "larp/gpu/host.h"
+#include "larp/gpu/host_adapter.h"
+#include "larp/gpu/nvapi.h"
 
 namespace larp::gpu::host {
 
@@ -103,6 +105,60 @@ void real_set_resource(ID3D12Device* device, ID3D12Resource* resource, residency
   residency::set_resource(device, resource, priority);
 }
 
+i32 real_check_feature(ID3D12Device* device, i32 feature, void* data, u32 size) {
+  return device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(feature), data, size);
+}
+
+bool real_discrete_nvidia(void* adapter) { return is_discrete_nvidia(adapter); }
+
+void real_note_status(std::string text) { nvapi::note_status(std::move(text)); }
+
+std::optional<u64> real_cpu_visible_vidmem(ID3D12Device* device) { return nvapi::cpu_visible_vidmem(device); }
+
+bool real_has_expanded_bar(u64 total) { return nvapi::has_expanded_bar(total); }
+
+i32 real_create_cpu_visible_heap(ID3D12Device* device, u64 size, ID3D12Heap** heap) {
+  *heap = nullptr;
+  return nvapi::create_cpu_visible_heap(device, size, heap);
+}
+
+i32 real_create_placed(ID3D12Device* device, ID3D12Heap* heap, u64 offset, const D3D12_RESOURCE_DESC& desc,
+                       u32 state, ID3D12Resource** out) {
+  *out = nullptr;
+  return device->CreatePlacedResource(heap, offset, &desc, static_cast<D3D12_RESOURCE_STATES>(state), nullptr,
+                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
+}
+
+i32 real_set_private_interface(ID3D12Resource* resource, const GUID& key, ID3D12Heap* heap) {
+  return resource->SetPrivateDataInterface(key, heap);
+}
+
+void real_set_heap(ID3D12Device* device, ID3D12Heap* heap, residency::Priority priority) {
+  residency::set_heap(device, heap, priority);
+}
+
+i32 real_create_heap(ID3D12Device* device, const D3D12_HEAP_DESC& desc, ID3D12Heap** out) {
+  *out = nullptr;
+  return device->CreateHeap(&desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(out));
+}
+
+void real_heap_counted(hostmem::Pool pool, ID3D12Heap* heap) { hostmem::heap(pool, heap); }
+
+i32 real_create_placed2(ID3D12Device10* device, ID3D12Heap* heap, u64 offset, const D3D12_RESOURCE_DESC1& desc,
+                        i32 layout, ID3D12Resource** out) {
+  *out = nullptr;
+  return device->CreatePlacedResource2(heap, offset, &desc, static_cast<D3D12_BARRIER_LAYOUT>(layout), nullptr, 0,
+                                       nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
+}
+
+i32 real_create_committed3(ID3D12Device10* device, const D3D12_HEAP_PROPERTIES& heap, i32 heap_flags,
+                           const D3D12_RESOURCE_DESC1& desc, i32 layout, ID3D12Resource** out) {
+  *out = nullptr;
+  return device->CreateCommittedResource3(&heap, static_cast<D3D12_HEAP_FLAGS>(heap_flags), &desc,
+                                          static_cast<D3D12_BARRIER_LAYOUT>(layout), nullptr, nullptr, 0, nullptr,
+                                          __uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
+}
+
 }  // namespace
 
 BufferCalls real_buffer_calls() noexcept {
@@ -120,6 +176,19 @@ BufferCalls real_buffer_calls() noexcept {
   c.create_committed = real_create_committed;
   c.committed = real_committed;
   c.set_resource = real_set_resource;
+  c.check_feature = real_check_feature;
+  c.discrete_nvidia = real_discrete_nvidia;
+  c.note_status = real_note_status;
+  c.cpu_visible_vidmem = real_cpu_visible_vidmem;
+  c.has_expanded_bar = real_has_expanded_bar;
+  c.create_cpu_visible_heap = real_create_cpu_visible_heap;
+  c.create_placed = real_create_placed;
+  c.set_private_interface = real_set_private_interface;
+  c.set_heap = real_set_heap;
+  c.create_heap = real_create_heap;
+  c.heap_counted = real_heap_counted;
+  c.create_placed2 = real_create_placed2;
+  c.create_committed3 = real_create_committed3;
   return c;
 }
 

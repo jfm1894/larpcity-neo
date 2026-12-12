@@ -229,6 +229,7 @@ Emitted emit_program(const Container& c, const NativeProgram& native, const ir::
   }
   shader.samplers = std::move(l.samplers);
   shader.root_cbvs = std::move(l.root_cbvs);
+  shader.table_cbvs = std::move(l.table_cbvs);
   shader.root_srvs = std::move(l.root_srvs);
   shader.root_uavs = std::move(l.root_uavs);
   shader.root_indexed_views = res.root_indexed_views;

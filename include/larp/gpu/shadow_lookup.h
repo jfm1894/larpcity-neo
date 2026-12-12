@@ -110,6 +110,8 @@ struct LookupHooks {
   bool (*pool_buffer)(usize start, u64 size, void** heap, u64* offset) = nullptr;
   bool (*pool_hold)(const HostRef& buffer, void* heap) = nullptr;
   void (*pool_refused)() = nullptr;
+  // host::host().is_some(): with no host the pool's buffer is not asked for and not refused (unset: a host).
+  bool (*host_present)() = nullptr;
   bool (*slab_place)(u64 size, void** heap, u64* at, std::shared_ptr<void>* placed) = nullptr;
   // bufobj::sent (first: Sent::First), bufobj::no_upload.
   void (*object_sent)(const bufobj::Object& object, bool first, std::span<const u8> bytes) = nullptr;

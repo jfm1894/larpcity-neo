@@ -114,7 +114,9 @@ Result<Path> Cache::get_or_convert(const Converter& c, std::span<const u8> input
   }
   auto out = c.convert(input);
   if (!out) {
-    LARP_LOG(Error, "pipeline", "converter failed", log_arg("converter", c.id()), log_arg("version", c.version()));
+    // (Debug, as the Rust says nothing here: the caller says why, and a program that does not translate may have a
+    // replacement that is used in its place.)
+    LARP_LOG(Debug, "pipeline", "converter failed", log_arg("converter", c.id()), log_arg("version", c.version()));
     return std::unexpected(out.error());
   }
   LARP_ZONE("cache: write");

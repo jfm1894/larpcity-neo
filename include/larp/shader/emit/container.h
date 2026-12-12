@@ -53,7 +53,7 @@ struct SigElement {
 };
 
 // ISG1/OSG1: 32-byte rows, then the names.
-[[nodiscard]] std::vector<u8> signature(std::span<const SigElement> elements, bool input);
+[[nodiscard]] std::vector<u8> signature(std::span<const SigElement> elements, bool input, bool sdk = false);
 
 // The most a mesh shader's outputs may take, in bytes (D3D12).
 inline constexpr u64 kMeshOutputLimit = 32 * 1024;
@@ -95,7 +95,7 @@ struct Psv {
 };
 
 // PSV0 with runtime info version 2 (validator 1.6).
-[[nodiscard]] std::vector<u8> psv(const Psv& p);
+[[nodiscard]] std::vector<u8> psv(const Psv& p, bool sdk = false);
 
 struct Part {
   std::array<u8, 4> fourcc{};

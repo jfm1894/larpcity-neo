@@ -214,16 +214,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     case WM_SYSKEYDOWN:
-      // Alt+Down opens a list, as in Windows' own.
-      if (wparam != VK_DOWN) break;
-      wparam = VK_F4;
-      [[fallthrough]];
     case WM_KEYDOWN: {
+      // Alt+Down opens a list, as in Windows' own. A key the view does not take goes on to Windows as it came
+      // (wparam is never changed here): Alt+Down handed on as Alt+F4 closed the launcher (exit code 0)
+      // whenever no list had the focus, as on a first start.
+      const std::optional<unsigned> key = ui::view_key(message == WM_SYSKEYDOWN, static_cast<unsigned>(wparam));
+      if (!key) break;
       bool handled = false;
       const std::string focus = w->input.focus;
-      const std::optional<ui::Action> action = ui::on_key(w->view, w->input, static_cast<unsigned>(wparam),
-                                                          GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0,
-                                                          &handled);
+      const std::optional<ui::Action> action = ui::on_key(w->view, w->input, *key, GetKeyState(VK_SHIFT) < 0,
+                                                          GetKeyState(VK_CONTROL) < 0, &handled);
       if (!handled) break;
       w->act(action);
       if (focus != w->input.focus || action) {

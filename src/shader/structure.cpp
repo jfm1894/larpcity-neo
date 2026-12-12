@@ -18,12 +18,42 @@ namespace gf = gfx10::fields;
 namespace detail {
 thread_local bool live_quads = true;
 
-usize Hash3::operator()(const std::tuple<u32, u32, u32>& k) const noexcept {
+usize BoolTable::index(u32 a, u32 b, u32 c) const noexcept {
   u64 h = 0;
-  for (const u64 n : {u64{std::get<0>(k)}, u64{std::get<1>(k)}, u64{std::get<2>(k)}})
+  for (const u64 n : {u64{a}, u64{b}, u64{c}})
     h = (((h << 5) | (h >> 59)) ^ n) * 0x517c'c1b7'2722'0a95ull;
-  return static_cast<usize>(h ^ (h >> 32));
+  const usize mask = slots_.size() - 1;
+  usize i = static_cast<usize>(h ^ (h >> 32)) & mask;
+  for (;;) {
+    const Slot& s = slots_[i];
+    if (s.result.id == kEmpty || (s.a == a && s.b == b && s.c == c)) return i;
+    i = (i + 1) & mask;
+  }
 }
+
+std::optional<Bool> BoolTable::find(u32 a, u32 b, u32 c) const noexcept {
+  if (slots_.empty()) return std::nullopt;
+  const Bool r = slots_[index(a, b, c)].result;
+  if (r.id == kEmpty) return std::nullopt;
+  return r;
+}
+
+void BoolTable::insert(u32 a, u32 b, u32 c, Bool result) {
+  if (slots_.empty() || used_ * 3 >= slots_.size() * 2) {
+    std::vector<Slot> old(slots_.empty() ? 32 : slots_.size() * 2);
+    slots_.swap(old);
+    used_ = 0;
+    for (const Slot& s : old) {
+      if (s.result.id == kEmpty) continue;
+      slots_[index(s.a, s.b, s.c)] = s;
+      ++used_;
+    }
+  }
+  Slot& dest = slots_[index(a, b, c)];
+  if (dest.result.id == kEmpty) ++used_;
+  dest = {a, b, c, result};
+}
+
 usize HashAtom::operator()(const Atom& a) const noexcept {
   u64 h = 0;
   for (const u64 n : {u64{a.kind}, u64{a.value.id}, u64{a.high.id}, a.constant})
@@ -218,8 +248,7 @@ Bool Bools::atom(const Atom& atom, usize born) {
 
 Bool Bools::mk(u32 v, Bool lo, Bool hi) {
   if (lo == hi) return lo;
-  const std::tuple<u32, u32, u32> key{v, lo.id, hi.id};
-  if (const auto it = unique_.find(key); it != unique_.end()) return it->second;
+  if (const auto hit = unique_.find(v, lo.id, hi.id)) return *hit;
   if (nodes_.size() >= kMaxNodes) {
     // The caller fails once it sees `overflow`.
     overflow_ = true;
@@ -227,7 +256,7 @@ Bool Bools::mk(u32 v, Bool lo, Bool hi) {
   }
   const Bool b{static_cast<u32>(nodes_.size())};
   nodes_.emplace_back(v, lo, hi);
-  unique_.emplace(key, b);
+  unique_.insert(v, lo.id, hi.id, b);
   return b;
 }
 
@@ -241,8 +270,7 @@ Bool Bools::ite(Bool f, Bool g, Bool h) {
   if (f == kTrue || g == h) return g;
   if (f == kFalse) return h;
   if (g == kTrue && h == kFalse) return f;
-  const std::tuple<u32, u32, u32> key{f.id, g.id, h.id};
-  if (const auto it = memo_.find(key); it != memo_.end()) return it->second;
+  if (const auto hit = memo_.find(f.id, g.id, h.id)) return *hit;
   const auto top = [&](Bool b) { return std::get<0>(nodes_[b.id]); };
   const u32 v = std::min({top(f), top(g), top(h)});
   const auto [f0, f1] = split(f, v);
@@ -251,7 +279,7 @@ Bool Bools::ite(Bool f, Bool g, Bool h) {
   const Bool lo = ite(f0, g0, h0);
   const Bool hi = ite(f1, g1, h1);
   const Bool r = mk(v, lo, hi);
-  memo_[key] = r;
+  memo_.insert(f.id, g.id, h.id, r);
   return r;
 }
 

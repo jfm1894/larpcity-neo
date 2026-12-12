@@ -2,9 +2,10 @@
 // Compiled into every `larp`; without LARP_RUST_GPU there is no such layer and the table is null.
 #include "mods.h"
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 
 #include "larp/ffi/gpu_rust_mods.h"
+#include "layer_cpp.h"
 #include "mods_text.h"
 
 namespace larp::app::mods {
@@ -12,7 +13,7 @@ namespace larp::app::mods {
 namespace {
 
 Arch arch() {
-  switch (larp_rs_mfg_arch()) {
+  switch (LARP_RS(mfg_arch)()) {
     case 0: return Arch::Blackwell;
     case 1: return Arch::Ada;
     case 2: return Arch::AmpereTuring;
@@ -20,17 +21,17 @@ Arch arch() {
   }
 }
 
-bool external_loaded() { return larp_rs_mfg_external_loaded(); }
-void set_external_loaded(bool loaded) { larp_rs_mfg_set_external_loaded(loaded); }
+bool external_loaded() { return LARP_RS(mfg_external_loaded)(); }
+void set_external_loaded(bool loaded) { LARP_RS(mfg_set_external_loaded)(loaded); }
 
 std::expected<std::wstring, MissingFile> find_streamline() {
   std::wstring text(1024, L'\0');
   bool found = false;
   static_assert(sizeof(wchar_t) == sizeof(uint16_t));
-  usize n = larp_rs_slfg_find_runtime(reinterpret_cast<uint16_t*>(text.data()), text.size(), &found);
+  usize n = LARP_RS(slfg_find_runtime)(reinterpret_cast<uint16_t*>(text.data()), text.size(), &found);
   if (n > text.size()) {
     text.resize(n);
-    n = larp_rs_slfg_find_runtime(reinterpret_cast<uint16_t*>(text.data()), text.size(), &found);
+    n = LARP_RS(slfg_find_runtime)(reinterpret_cast<uint16_t*>(text.data()), text.size(), &found);
   }
   text.resize(n < text.size() ? n : text.size());
   if (found) return text;
@@ -50,7 +51,7 @@ std::expected<std::wstring, MissingFile> find_streamline() {
   return std::unexpected(std::move(missing));
 }
 
-void prefer_streamline() { larp_rs_slfg_prefer(); }
+void prefer_streamline() { LARP_RS(slfg_prefer)(); }
 
 constexpr Layer kLayer{&arch, &external_loaded, &set_external_loaded, &find_streamline, &prefer_streamline};
 

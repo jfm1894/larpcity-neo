@@ -842,6 +842,12 @@ std::vector<std::string> focus_order(const View& view) {
   return order;
 }
 
+std::optional<unsigned> view_key(bool alt, unsigned key) noexcept {
+  if (!alt) return key;
+  if (key == VK_DOWN) return static_cast<unsigned>(VK_F4);
+  return std::nullopt;
+}
+
 std::optional<Action> on_key(const View& view, Input& input, unsigned key, bool shift, bool ctrl, bool* handled) {
   *handled = true;
   const int pages = static_cast<int>(view.nav.size());

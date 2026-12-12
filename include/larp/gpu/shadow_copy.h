@@ -96,6 +96,8 @@ struct CopyHooks {
   void (*note_readback)(void* list, const ShadowRef& copy, usize address, usize len) = nullptr;
 };
 void set_copy_hooks(const CopyHooks& hooks) noexcept;
+// The table in use (read it, change entries, set it back: set_copy_hooks takes a whole table).
+[[nodiscard]] const CopyHooks& copy_hooks() noexcept;
 
 // Of a copy in the card's memory: the rest of it.
 struct Card {
@@ -326,6 +328,8 @@ struct WideHooks {
   void (*stall_doing)(WideDoing what, u64 n, bool start) = nullptr;
 };
 void set_wide_hooks(const WideHooks& hooks) noexcept;
+// The table as set last (so one entry can be set and the others kept).
+[[nodiscard]] WideHooks wide_hooks() noexcept;
 // The calling thread's calls of `wide_run` are counted apart from the
 // submitting side's (the thread that lands flights).
 void wide_behind() noexcept;

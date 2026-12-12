@@ -27,6 +27,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -331,11 +332,68 @@ struct DrawHooks {
   // ran): a draw counted by the title's queries open on the list.
   bool (*host_list_queries_open)(const HostList* list) = nullptr;
   void (*query_drawn)(const HostList* list, bool ran) = nullptr;
+  // --- gpu-draw-9a: State::draw, State::draw_indexed ---
+  // State::rectangles(list, count, first): the rectangles of vertices
+  // first..first + count bound as triangles in vertex buffers of their own
+  // (gpu-draw-9b fills it). Null: false, the draw is dropped.
+  bool (*rectangles)(const State& state, const HostList* list, u32 count, u32 first) = nullptr;
+  // A host texture's width, height and format (GetDesc). Null: zeros.
+  std::array<u64, 3> (*texture_desc)(ID3D12Resource* texture) = nullptr;
+  // host::read_into: title memory at `from` into `into` (reads inside
+  // buffers the card owns counted); false where a page is not readable.
+  // Null: false.
+  bool (*host_read_into)(u64 from, std::span<u8> into) = nullptr;
+  // The commands DrawInstanced(count, instances, first vertex, first
+  // instance) and DrawIndexedInstanced(count, instances, first index, base
+  // vertex, first instance).
+  void (*draw_instanced)(const HostList* list, u32 count, u32 instances, u32 first, u32 first_instance) = nullptr;
+  void (*draw_indexed_instanced)(const HostList* list, u32 count, u32 instances, u32 first, i32 base,
+                                 u32 first_instance) = nullptr;
+  // --- gpu-draw-9b: State::rectangles ---
+  // pieces::readable(address, len, Reader::Rects): where a piece's bytes
+  // are read (its system copy), else the address itself. Null: the address.
+  u64 (*pieces_readable_rects)(u64 address, u64 len) = nullptr;
+  // pieces::rects_gone: a piece's system copy was gone at the read. Null:
+  // not counted.
+  void (*pieces_rects_gone)() = nullptr;
+  // HostList::defer_host_read(src, len, read): `read` run when the list is
+  // submitted (it may be run more than once). Null: run at once.
+  void (*host_list_defer_host_read)(const HostList* list, const u8* src, usize len,
+                                    std::move_only_function<void()> read) = nullptr;
+  // watch::title_memory_reading(at, len) (waits until no change of mapping
+  // meets the bytes and holds that) and the end of its guard. Null: not
+  // waited.
+  void (*title_memory_reading)(usize at, usize len) = nullptr;
+  void (*title_memory_read_done)(usize at, usize len) = nullptr;
+  // safecopy::copy_known(src, dst, len): a read that fails instead of
+  // faulting. Null: false (a piece's vertices read as zeros).
+  bool (*safecopy_copy_known)(const u8* src, u8* dst, usize len) = nullptr;
+  // The command IASetVertexBuffers(slot, one view); `address` is the GPU
+  // address.
+  void (*vertex_buffer_at)(const HostList* list, u32 slot, const VertexView& view) = nullptr;
+  // --- gpu-draw-9c: State::execute_indirect ---
+  // indirect.rs's bounded(hash): the program bounds its records itself (a
+  // dispatch of it is not clamped in parts). Null: false.
+  bool (*indirect_bounded)(std::string_view hash) = nullptr;
+  // indirect.rs's bound_split(list, (buffer, offset)): one dispatch record
+  // clamped into SPLIT parts in a scratch buffer: where they are. Null:
+  // none (the execution is dropped).
+  std::optional<std::pair<HostRef, u64>> (*indirect_bound_split)(const HostList* list, const HostRef& buffer,
+                                                                 u64 offset) = nullptr;
+  // The command ExecuteIndirect(signature, max, buffer, at, count buffer
+  // (null: none), count offset).
+  void (*execute_indirect)(const HostList* list, const HostRef& signature, u32 max, const HostRef& buffer, u64 at,
+                           const HostRef* count, u64 count_offset) = nullptr;
 };
 void set_draw_hooks(const DrawHooks& hooks) noexcept;
 [[nodiscard]] const DrawHooks& draw_hooks() noexcept;
 // The commands as D3D12 calls, bufobj's count; the rest left as it is.
 void install_defaults() noexcept;
+// draw.rs in the tables of the modules that ask it (draw_install.cpp):
+// ListHooks' draw_* entries (a list's State as its RecordState),
+// QueueHooks::draw_drawn, DescriptorHooks::draw_forget_heap; each table
+// read first, its other entries kept.
+void install() noexcept;
 
 // tablefill.rs's `Described`: what describes a view table (nothing; a
 // fill's, with the layout it was given; persistent table `index`).
@@ -361,7 +419,17 @@ struct Counts {
   bool operator==(const Counts&) const = default;
 };
 
+// The allocation behind an Own::Place word. Retain the actual allocation
+// across table reuse, including list uploads filled only at submission.
+// An in-heap word supplies the buffer and offset itself.
+struct TableConstants {
+  HostRef buffer;
+  u64 offset = 0;
+  u32 size = 0;
+};
+
 struct Built {
+  std::map<u32, TableConstants> constants;
   bool made = false;
   u64 part = 0;
   u64 list = 0;
@@ -449,6 +517,7 @@ struct Entry {
   bool owed = false;
   Lasts lasts = Lasts::Counts;
   Own own = Own::None;
+  TableConstants constants{};
 };
 
 // Where a table's list is: in the root slot, or the state's for persistent

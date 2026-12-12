@@ -330,6 +330,14 @@ void ours(usize at, usize len);
 
 // ---- Lookups and slots ----
 
+// The textures the title placed in [base, base + len), for the line of the allocator whose arena that is: how
+// many, the bytes their levels take there, and the bytes of the 4 KiB pages that lie wholly inside them, textures
+// that touch taken as one run.
+struct PlacedIn {
+  u64 textures = 0, bytes = 0, pages = 0;
+};
+[[nodiscard]] PlacedIn placed_in(u64 base, u64 len);
+
 // Whether the texture `view` shows has had a drain; none: no entry for it.
 [[nodiscard]] std::optional<bool> peek_ready(const descriptor::View& view);
 [[nodiscard]] Found lookup(const descriptor::View& view);
@@ -530,6 +538,8 @@ struct Sizes {
   usize entries = 0, waiting = 0, shown = 0, held = 0, lingering = 0, freed = 0, uploads = 0;
 };
 [[nodiscard]] Sizes sizes();
+// placed_in's figures of textures `placed` (the address and the bytes of each), in the order of their addresses.
+[[nodiscard]] PlacedIn placed_sums(std::span<const std::pair<u64, u64>> placed);
 // Tests: everything the registry and the queue hold, forgotten.
 void reset();
 // `size` bytes at `address` with the `runs` of them read from title memory:

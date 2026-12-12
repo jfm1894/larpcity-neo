@@ -4,7 +4,12 @@
 // declared on the Host in host.h, defined in host_buffers.cpp). Every D3D12 call and every call into a module
 // outside this file goes through `BufferCalls` (host_buffers_win.cpp fills the real ones), so that the decisions run
 // on stand-ins in tests and the refdiff. Lines go through host_device.h's DeviceCalls::log, releases through its
-// DeviceCalls::release; Gone::attach is host_retire.h's GoneHooks::attach (unset: nothing, until host-20c).
+// DeviceCalls::release; Gone::attach is host_retire.h's GoneHooks::attach (unset: nothing, until host-21 calls
+// host_gone.h's fill_gone_hooks()).
+// Part two (gpu-host-6b, host_shared.cpp): Host::shared_scratch, shared_buffer, card_mapped_buffer(_as)
+// (17701-17931), declared on the Host in host.h, with their calls in the same table.
+// Part three (gpu-host-6c, host_card.cpp): Host::uav_buffer, owned_title_buffer, uav_buffer_in_heap and
+// uav_buffer_from (17933-18111), the same way.
 #pragma once
 
 #include <atomic>
@@ -24,6 +29,11 @@ struct ID3D12Device;
 struct ID3D12Resource;
 struct D3D12_HEAP_PROPERTIES;
 struct D3D12_RESOURCE_DESC;
+struct ID3D12Heap;
+struct _GUID;
+struct ID3D12Device10;
+struct D3D12_HEAP_DESC;
+struct D3D12_RESOURCE_DESC1;
 
 namespace larp::gpu::host {
 
@@ -64,6 +74,33 @@ struct BufferCalls {
   void (*set_resource)(ID3D12Device* device, ID3D12Resource* resource, residency::Priority priority) = nullptr;
   // larp_gpu::made::at(what, bytes) for `caller` (unset: nothing until made.rs is ported).
   void (*made_at)(const char* what, u64 bytes, const std::source_location& caller) = nullptr;
+  // gpu-host-6b. CheckFeatureSupport(feature, data, size): its HRESULT.
+  i32 (*check_feature)(ID3D12Device* device, i32 feature, void* data, u32 size) = nullptr;
+  // Host::is_discrete_nvidia of the Host's adapter (unset: host_adapter.h's).
+  bool (*discrete_nvidia)(void* adapter) = nullptr;
+  // nvapi's note_status, cpu_visible_vidmem, has_expanded_bar, create_cpu_visible_heap (unset: nvapi.h's).
+  void (*note_status)(std::string text) = nullptr;
+  std::optional<u64> (*cpu_visible_vidmem)(ID3D12Device* device) = nullptr;
+  bool (*has_expanded_bar)(u64 total) = nullptr;
+  i32 (*create_cpu_visible_heap)(ID3D12Device* device, u64 size, ID3D12Heap** heap) = nullptr;
+  // CreatePlacedResource(heap, offset, desc, state, no clear value): its HRESULT; `*out` the buffer, if any.
+  i32 (*create_placed)(ID3D12Device* device, ID3D12Heap* heap, u64 offset, const D3D12_RESOURCE_DESC& desc,
+                       u32 state, ID3D12Resource** out) = nullptr;
+  // SetPrivateDataInterface(key, heap): its HRESULT.
+  i32 (*set_private_interface)(ID3D12Resource* resource, const _GUID& key, ID3D12Heap* heap) = nullptr;
+  // residency::set_heap (unset: its).
+  void (*set_heap)(ID3D12Device* device, ID3D12Heap* heap, residency::Priority priority) = nullptr;
+  // gpu-host-6c. CreateHeap(desc): its HRESULT; `*out` the heap, if any.
+  i32 (*create_heap)(ID3D12Device* device, const D3D12_HEAP_DESC& desc, ID3D12Heap** out) = nullptr;
+  // hostmem::heap (unset: its).
+  void (*heap_counted)(hostmem::Pool pool, ID3D12Heap* heap) = nullptr;
+  // ID3D12Device10's CreatePlacedResource2(heap, offset, desc, layout, no clear value, no castable formats) and
+  // CreateCommittedResource3(heap, heap_flags, desc, layout, no clear value, no protected session, no castable
+  // formats): their HRESULT; `*out` the buffer, if any.
+  i32 (*create_placed2)(ID3D12Device10* device, ID3D12Heap* heap, u64 offset, const D3D12_RESOURCE_DESC1& desc,
+                        i32 layout, ID3D12Resource** out) = nullptr;
+  i32 (*create_committed3)(ID3D12Device10* device, const D3D12_HEAP_PROPERTIES& heap, i32 heap_flags,
+                           const D3D12_RESOURCE_DESC1& desc, i32 layout, ID3D12Resource** out) = nullptr;
 };
 // The calls in use (unset entries: the real ones on Windows).
 [[nodiscard]] const BufferCalls& buffer_calls() noexcept;
@@ -125,8 +162,11 @@ class Counted {
 };
 
 namespace detail {
-// Forgets notes_on's and names_on's answers (tests, refdiff: the Rust's OnceLocks are read once per process).
+// Forgets notes_on's, names_on's and card_mapped_buffer_as's answers (tests, refdiff: the Rust's OnceLocks are
+// read once per process).
 void reset_buffer_switches() noexcept;
+// Forgets card_mapped_buffer_as's answer (host_shared.cpp; reset_buffer_switches calls it).
+void reset_mapped_kind() noexcept;
 }  // namespace detail
 
 }  // namespace larp::gpu::host

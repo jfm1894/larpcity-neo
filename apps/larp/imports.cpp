@@ -19,12 +19,16 @@
 #include <windows.h>
 #endif
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 #include "larp/ffi/gpu_rust.h"
 #if defined(LARP_FLAVOR_AMD)
 #include "larp/ffi/gpu_rust_amd.h"
 #endif
 #include "larp/ffi/gpu_rust_runtime.h"
+#include "layer_cpp.h"
+#endif
+#if defined(LARP_GPU_LAYER) && !defined(LARP_RUST_GPU)
+#include "native_runtime.h"
 #endif
 
 namespace larp::app::imports {
@@ -40,7 +44,7 @@ void say(std::format_string<A...> fmt, A&&... a) {
   std::fflush(stdout);
 }
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 
 // larp.exe's folder (run.rs's `current_exe().parent()`); empty if unknown.
 std::filesystem::path exe_folder() {
@@ -87,17 +91,35 @@ std::string text_from(F&& give) {
   return text;
 }
 
+#if defined(LARP_RUST_GPU)
 void* opus_create(u32 channels) { return larp_rs_opus_new(channels); }
 i32 opus_decode(void* decoder, const u8* packet, usize len, f32* pcm, usize max_frames) {
   return larp_rs_opus_decode(decoder, packet, len, pcm, max_frames);
 }
+void opus_destroy(void* decoder) { larp_rs_opus_free(decoder); }
+bool opus_reset(void* decoder) { return larp_rs_opus_reset(decoder); }
+void* heap_alloc(size_t size, size_t align) { return larp_rs_alloc(size, align); }
+void heap_free(void* block, size_t size, size_t align) { larp_rs_free(block, size, align); }
+u8 heap_kind() { return larp_rs_heap(); }
+#else
+// The C++-only build (no Rust library): libopus and mimalloc (native_runtime.h).
+void* opus_create(u32 channels) { return native::opus_new(channels); }
+i32 opus_decode(void* decoder, const u8* packet, usize len, f32* pcm, usize max_frames) {
+  return native::opus_decode(decoder, packet, len, pcm, max_frames);
+}
+void opus_destroy(void* decoder) { native::opus_free(decoder); }
+bool opus_reset(void* decoder) { return native::opus_reset(decoder); }
+void* heap_alloc(size_t size, size_t align) { return native::alloc(size, align); }
+void heap_free(void* block, size_t size, size_t align) { native::free(block, size, align); }
+u8 heap_kind() { return native::heap(); }
+#endif
 
 constexpr std::string_view kBvhDll = "xboxbvhbuilder";
 constexpr std::string_view kFfxDll = "amd_fidelityfx_loader_xbox";
 
 void dlss_not_used(std::string_view reason) {
   say("dlss           not used: {}", reason);
-  larp_rs_dlss_not_used(reinterpret_cast<const uint8_t*>(reason.data()), reason.size());
+  LARP_RS(dlss_not_used)(reinterpret_cast<const uint8_t*>(reason.data()), reason.size());
 }
 
 // dlss::DLSS, FSR, DITTO, and which `larp_rs_upscaler_prepare` readies each.
@@ -115,7 +137,7 @@ constexpr Upscaler kUpscalers[] = {{1, 0, "DLSS"}, {2, 1, "FSR"}, {3, 3, "DittoS
 void install_runtime() {
   // The settings menu over the game: its panel, status lines and the first-person view.
   install_menu_host();
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
   // XMemAllocDefault's blocks from the bridge's allocator, as the release's (std::alloc::alloc: mimalloc
   // unless LARP_SYSTEM_HEAP=1 or a build without it). LARP_XMEM_SYSTEM_HEAP=1 keeps the C runtime's heap
   // for these blocks alone. Before the title runs, so every block of a run comes from one heap.
@@ -123,35 +145,43 @@ void install_runtime() {
     const char* const asked = std::getenv("LARP_XMEM_SYSTEM_HEAP");
     const bool system_heap =
         hle::xmem::system_heap_asked(asked != nullptr ? std::optional<std::string_view>(asked) : std::nullopt);
-    if (!system_heap) hle::xmem::set_default_heap(hle::xmem::DefaultHeap{&larp_rs_alloc, &larp_rs_free});
+    if (!system_heap) hle::xmem::set_default_heap(hle::xmem::DefaultHeap{&heap_alloc, &heap_free});
     log_text(Level::Info, "larp::run",
              std::format("XMemAllocDefault: blocks from {} (the bridge's allocator is {}; LARP_XMEM_SYSTEM_HEAP, "
                          "LARP_SYSTEM_HEAP)",
                          system_heap ? "the C runtime's heap" : "the bridge's allocator",
-                         larp_rs_heap() == 1 ? "mimalloc" : "the process heap"));
+                         heap_kind() == 1 ? "mimalloc" : "the process heap"));
   }
   hle::apu::set_decoder(hle::apu::Decoder{
       .create = &opus_create,
-      .destroy = &larp_rs_opus_free,
-      .reset = &larp_rs_opus_reset,
+      .destroy = &opus_destroy,
+      .reset = &opus_reset,
       .decode = &opus_decode,
   });
   hle::settings::set_layer(hle::settings::Layer{
-      .reflex_set = &larp_rs_reflex_set,
+      .reflex_set = &LARP_RS(reflex_set),
 #if defined(LARP_FLAVOR_AMD)
       .antilag_set = &larp_rs_antilag_set,
 #endif
+#if defined(LARP_RUST_GPU) && defined(LARP_CPP_GPU)
+      // The Rust layer's clock only (patches/rust/upstream/0137): the C++ one has no such call yet.
+      .frame_setting_rate =
+          [](u32 rate) {
+            if (!layer::cpp()) larp_rs_frame_setting_rate(rate);
+          },
+#elif defined(LARP_RUST_GPU)
       .frame_setting_rate = &larp_rs_frame_setting_rate,
-      .dlssfg_ask = &larp_rs_dlssfg_ask,
-      .dlss_ask_upscaler = &larp_rs_dlss_ask_upscaler,
-      .dlss_ask_scale = &larp_rs_dlss_ask_scale,
-      .sharpen_ask = &larp_rs_sharpen_ask,
-      .dlssfg_ask_generator = &larp_rs_dlssfg_ask_generator,
-      .cardmem_ask_texture_drop = &larp_rs_cardmem_ask_texture_drop,
+#endif
+      .dlssfg_ask = &LARP_RS(dlssfg_ask),
+      .dlss_ask_upscaler = &LARP_RS(dlss_ask_upscaler),
+      .dlss_ask_scale = &LARP_RS(dlss_ask_scale),
+      .sharpen_ask = &LARP_RS(sharpen_ask),
+      .dlssfg_ask_generator = &LARP_RS(dlssfg_ask_generator),
+      .cardmem_ask_texture_drop = &LARP_RS(cardmem_ask_texture_drop),
 #if defined(LARP_RUST_SRC_RELEASE)
       // Only the released layer has the part: without it the slot stays empty, and the settings say that
       // `exposure` has no effect.
-      .exposure_ask = &larp_rs_exposure_ask,
+      .exposure_ask = &LARP_RS(exposure_ask),
 #endif
   });
 #endif
@@ -160,11 +190,11 @@ void install_runtime() {
 std::optional<std::string> bvh_builder([[maybe_unused]] const loader::LoadedImage& image,
                                        [[maybe_unused]] std::string_view blake3_hex,
                                        [[maybe_unused]] BvhMemory bvh_memory) {
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
   constexpr std::string_view kPrebuild = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
   // bvh::prebuild, build, rehydrate, copy.
   uintptr_t f[4] = {};
-  larp_rs_bvh_functions(f);
+  LARP_RS(bvh_functions)(f);
   const std::array<std::pair<std::string_view, uptr>, 4> imports = {{
       {kPrebuild, f[0]},
       {"?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", f[1]},
@@ -193,7 +223,7 @@ std::optional<std::string> bvh_builder([[maybe_unused]] const loader::LoadedImag
     if (symbol == kPrebuild) console_prebuild = original->value_or(0);
     log_text(Level::Debug, "larp::run", std::format("hook: {} (host ray tracing)", symbol));
   }
-  larp_rs_bvh_now_hooked(console_prebuild);
+  LARP_RS(bvh_now_hooked)(console_prebuild);
 #else
   LARP_LOG(Warn, "larp::run",
            "hook: none for the ray-tracing structure builder: this build's GPU layer has no ray tracing (LARP_RUST_GPU)");
@@ -206,14 +236,14 @@ std::optional<std::string> dlss([[maybe_unused]] std::string_view blake3_hex,
                                 [[maybe_unused]] UpscalerMode upscaler_mode,
                                 [[maybe_unused]] CameraSource camera_source,
                                 [[maybe_unused]] UpscalerMode pick_only) {
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
   const game::hooks::Hooks* const build = game::hooks::hooks(blake3_hex);
   const bool has_mode = build != nullptr && build->upscaler_mode.has_value();
   // With no PC upscaler the pick alone is detoured.
   const auto fall_back = [&] {
     if (has_mode && pick_only != nullptr) (void)pick_only(image.base(), *build->upscaler_mode);
   };
-  if (!larp_rs_dlss_wanted()) {
+  if (!LARP_RS(dlss_wanted)()) {
     fall_back();
     return std::nullopt;
   }
@@ -227,7 +257,7 @@ std::optional<std::string> dlss([[maybe_unused]] std::string_view blake3_hex,
   }
   // dlss::create_context, destroy_context, query, dispatch.
   uintptr_t f[4] = {};
-  larp_rs_dlss_ffx_functions(f);
+  LARP_RS(dlss_ffx_functions)(f);
   const std::array<std::pair<std::string_view, uptr>, 4> imports = {{
       {"ffxCreateContext", f[0]},
       {"ffxDestroyContext", f[1]},
@@ -251,13 +281,13 @@ std::optional<std::string> dlss([[maybe_unused]] std::string_view blake3_hex,
   for (const auto& [upscaler, which, name] : kUpscalers) {
     bool ok = false;
     const std::string line =
-        text_from([&](uint8_t* buf, usize cap) { return larp_rs_upscaler_prepare(which, &ok, buf, cap); });
+        text_from([&](uint8_t* buf, usize cap) { return LARP_RS(upscaler_prepare)(which, &ok, buf, cap); });
     if (ok) {
       say("dlss           {}: {}", name, line);
       ready = true;
     } else {
       say("dlss           {} not there: {}", name, line);
-      larp_rs_dlss_missing(upscaler, reinterpret_cast<const uint8_t*>(line.data()), line.size());
+      LARP_RS(dlss_missing)(upscaler, reinterpret_cast<const uint8_t*>(line.data()), line.size());
     }
   }
   if (!ready) {
@@ -281,7 +311,7 @@ std::optional<std::string> dlss([[maybe_unused]] std::string_view blake3_hex,
     if (camera_source != nullptr) (void)camera_source(blake3_hex, image.base());
     // Each generator's answer: NGX's where DLSS's prepare made it ready,
     // AMD's where its runtime loads.
-    const std::string lines = text_from([](uint8_t* buf, usize cap) { return larp_rs_dlssfg_prepare(buf, cap); });
+    const std::string lines = text_from([](uint8_t* buf, usize cap) { return LARP_RS(dlssfg_prepare)(buf, cap); });
     for (usize at = 0; at <= lines.size();) {
       const usize end = std::min(lines.find('\n', at), lines.size());
       if (end > at) say("dlss           {}", std::string_view(lines).substr(at, end - at));

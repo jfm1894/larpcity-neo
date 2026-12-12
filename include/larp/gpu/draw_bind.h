@@ -66,6 +66,28 @@ inline constexpr u8 kSlotInstances = kSlotRtas;
          root != RootType::ImmediateSampler && root != RootType::ResourceHeap && root != RootType::SamplerHeap;
 }
 
+struct TableRoot {
+  u64 gpu = 0;
+  u32 bias = 0;
+};
+
+// Direct only if every row the instruction can fetch is in this view
+// and the 64 KiB CBV starting at the rounded-down address. A computed
+// read may reach any row. Ignore low address bits only in whole rows.
+[[nodiscard]] constexpr std::optional<TableRoot> direct_table_root(u64 gpu, u64 room, u32 size,
+                                                                   const shader::resource::TableCbv& view) {
+  const u32 early = static_cast<u32>(gpu & 255);
+  const u32 bytes = view.computed ? shader::resource::kTableCbvBytes : view.end;
+  if (gpu < 256 || early % 16 || !bytes || bytes > shader::resource::kTableCbvBytes - early ||
+      size > room || ((bytes + 15) & ~15u) > size) return std::nullopt;
+  return TableRoot{gpu - early, early / 16};
+}
+
+// root_view for a table: a bounded, padded copy of the actual list
+// allocation when that allocation cannot be read directly.
+[[nodiscard]] std::optional<TableRoot> root_view(const HostList* list, u32 word, const TableConstants& source,
+                                                 const shader::resource::TableCbv& view);
+
 // State::bind_root_if_changed's root and the pipeline by their host object.
 // `a`: memo_scope, pass_state_left, draws_by_pipeline, mark, pipeline_name,
 // id, cast_use_clear, heap_host, keep, descriptor_heaps, root_signature,
@@ -176,6 +198,16 @@ template <class A, class St, class P>
       values.clear();
       values.resize(dwords, 0);
       for (const auto& u : t.host.user_data) {
+        if constexpr (requires { stage.table_cbvs; }) {
+          const u32 k = static_cast<u32>(u.root) - shader::resource::kUserTableBias;
+          if (k < stage.table_cbvs.size()) {
+            const auto root_cbv = a.table_root(st, list, compute, t.host.table_cbvs.at(k), made);
+            if (!root_cbv) return false;
+            st.sent.set(list, compute, stage.table_cbvs[k], Arg::Cbv, root_cbv->gpu);
+            values.at(u.index) = root_cbv->bias;
+            continue;
+          }
+        }
         if (u.root == static_cast<shader::RootType>(kUserViewBias)) {
           values.at(u.index) = a.view_bias(st, compute, u.slot);
           continue;

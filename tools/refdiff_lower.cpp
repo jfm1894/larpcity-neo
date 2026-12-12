@@ -750,8 +750,10 @@ gpu::HostShader as_kept(const em::HostShader& s) {
 
 // See the top. The spec's lines (those of `emit key`): a line that is not
 // read, the view heap's null slot, the end of the title's slots, the host's
-// widest wave, the package version, then the files of the Rust's
-// `larp_shader::sources()` in its order and its shader_cache.rs last.
+// widest wave, the package version (not hashed since Neo patch upstream/0106),
+// then the files of the Rust's `larp_shader::sources()` in its order and its
+// shader_cache.rs last. The host-NVIDIA byte (upstream/0105) is this
+// process's (LARP_REFDIFF_HOST_NVIDIA=1).
 int cache_run(const char* file, const char* cache, const char* spec) {
   std::string text;
   if (!file_text(spec, &text)) return 2;
@@ -779,11 +781,11 @@ int cache_run(const char* file, const char* cache, const char* spec) {
     build.pod(static_cast<u64>(source.size()));
     build.update(source);
   }
-  build.update(lines[4].data(), lines[4].size());
   build.pod(em::loop_limit());
   build.pod(heap);
   build.pod(title);
   build.pod(static_cast<u8>(em::host_uses_wave32()));
+  build.pod(static_cast<u8>(em::host_nvidia()));
   for (const std::string_view name : sh::kSwitches) {
     build.update(name.data(), name.size());
     build.update("=", 1);
@@ -867,6 +869,11 @@ int cache_run(const char* file, const char* cache, const char* spec) {
 // refdiff's modes of this file; -1: `argv` names none of them.
 int lower_run(int argc, char** argv) {
   if (argc < 2) return -1;
+  // LARP_REFDIFF_HOST_NVIDIA=1: lowered as on an NVIDIA host (Neo patch upstream/0105's user-data rows), as the
+  // Rust harness's main does with the same variable.
+  if (const char* v = std::getenv("LARP_REFDIFF_HOST_NVIDIA"); v != nullptr && std::string_view(v) == "1") {
+    em::set_host_nvidia(true);
+  }
   const std::string_view mode = argv[1];
   const auto limit = [&](int at) { return argc > at ? std::strtoull(argv[at], nullptr, 10) : ~0ull; };
   if (mode == "translate") {

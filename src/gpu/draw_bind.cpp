@@ -98,6 +98,21 @@ struct BindReal {
                              bool compute) {
     draw::sampler_tables(st, list, used, compute);
   }
+  static std::optional<TableRoot> table_root(State& st, const HostList* list, bool compute,
+                                             const shader::resource::TableCbv& view,
+                                             std::span<const std::pair<u8, u32>> made) {
+    const auto& slots = st.table_slots[compute ? 1 : 0];
+    if (view.slot < slots.size() && std::ranges::any_of(made, [&](auto m) { return m.first == view.slot; })) {
+      const auto& d = slots[view.slot].described;
+      const At at = d.kind == Described::Kind::Persistent ? At{true, static_cast<u32>(d.value)} : At{false, view.slot};
+      const Built& b = built_ref(st, compute, at);
+      const u32 k = view.dword / 8;
+      if (const auto it = b.constants.find(k); it != b.constants.end() && k < b.words.size())
+        return draw::root_view(list, b.words[k], it->second, view);
+    }
+    // Null view or an entry beyond the table.
+    return draw::root_view(list, 0, TableConstants{}, view);
+  }
   static u32 view_bias(State& st, bool compute, u8 slot) {
     return draw::view_bias(st.roots_ref(compute), st.upload_blocks, slot,
                            [&](u64 address) { return st.memo.find(address, 1, Asker::ViewBias); });

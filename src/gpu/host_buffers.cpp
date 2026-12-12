@@ -127,6 +127,19 @@ void set_buffer_calls(const BufferCalls& calls) noexcept {
   take(merged.committed, calls.committed);
   take(merged.set_resource, calls.set_resource);
   take(merged.made_at, calls.made_at);
+  take(merged.check_feature, calls.check_feature);
+  take(merged.discrete_nvidia, calls.discrete_nvidia);
+  take(merged.note_status, calls.note_status);
+  take(merged.cpu_visible_vidmem, calls.cpu_visible_vidmem);
+  take(merged.has_expanded_bar, calls.has_expanded_bar);
+  take(merged.create_cpu_visible_heap, calls.create_cpu_visible_heap);
+  take(merged.create_placed, calls.create_placed);
+  take(merged.set_private_interface, calls.set_private_interface);
+  take(merged.set_heap, calls.set_heap);
+  take(merged.create_heap, calls.create_heap);
+  take(merged.heap_counted, calls.heap_counted);
+  take(merged.create_placed2, calls.create_placed2);
+  take(merged.create_committed3, calls.create_committed3);
   // The tables set stay for the process (a few per test run).
   g_calls.store(new BufferCalls(merged), std::memory_order_release);
 }
@@ -189,6 +202,7 @@ void set_name(void* object, std::string_view text) {
 void reset_buffer_switches() noexcept {
   // The old answers are leaked: a thread may still read them.
   g_switches.store(nullptr, std::memory_order_release);
+  reset_mapped_kind();
 }
 
 }  // namespace detail

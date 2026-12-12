@@ -53,6 +53,8 @@ u32 State::host_word(bool cs, u32 kind, u8 slot, u32 dword, const MemoryReady* m
   namespace em = larp::shader::emit;
   // Set between the parts of a large dispatch (`group_base`).
   if (kind == em::shader::kUserGroupBase) return 0;
+  // Added to the row of every other user-data read (kUserZero).
+  if (kind == em::shader::kUserZero) return 0;
   // The pixels of the quad the draw enables (quad_pipeline).
   if (kind == em::shader::kUserQuadMask) return quad_bits;
   if (kind == em::shader::kUserMemoryBase) return memory != nullptr ? memory->base : 0;

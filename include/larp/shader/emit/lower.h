@@ -36,6 +36,7 @@ struct Lowered {
   // Bit n: immediate sampler n is used for comparisons.
   u64 cmp_samplers = 0;
   std::vector<u8> root_cbvs;
+  std::vector<resource::TableCbv> table_cbvs;
   std::vector<u8> root_srvs;
   std::vector<u8> root_uavs;
   // See HostShader::half_views.
@@ -65,6 +66,7 @@ struct Parts {
   std::vector<container::SigElement> prims;
   // Mesh: what the group id arrives multiplied by.
   u32 mesh_stride = 0;
+  TranslationOptions options = translation_options();
 };
 
 [[nodiscard]] std::expected<Lowered, ShaderError> lower(const Parts& parts);

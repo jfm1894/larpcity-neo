@@ -44,9 +44,17 @@ struct Source {
 
 // The switches the translation of a shader reads (`LARP_...`): part of what
 // a kept translation was made with.
-inline constexpr std::array<std::string_view, 4> kSwitches = {
+inline constexpr std::array<std::string_view, 12> kSwitches = {
+    "LARP_TABLE_BOUNDS",
+    "LARP_DXIL_LAYOUT",
+    "LARP_WIDE_SMEM",
+    "LARP_COMPACT_HALF",
+    "LARP_FAST_MINMAX",
+    "LARP_MESH_COUNTS",
+    "LARP_NATIVE_F16",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_ROOT_CBV",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 };
@@ -62,10 +70,46 @@ using by_hash::rules_for;
 void set_host_max_wave(u32 lanes) noexcept;
 // Whether lowering uses the forms for an adapter limited to 32 lanes.
 [[nodiscard]] bool host_uses_wave32() noexcept;
+// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to
+// their user-data rows (shader::kUserZero says why; Neo patch upstream/0105).
+void set_host_nvidia(bool nvidia) noexcept;
+// Whether the host GPU is NVIDIA's (set_host_nvidia; false until set).
+[[nodiscard]] bool host_nvidia() noexcept;
+
+// Optional lowering rules. Keep the requested bits distinct from hardware support
+// so even an unsupported request has its own cache identity.
+struct TranslationOptions {
+  bool fast_minmax = false;
+  bool mesh_counts = false;
+  bool native_f16 = false;
+  bool supports_f16 = false;
+  bool convert_half = false;  // NVIDIA conversion only, with f32 arithmetic.
+  bool sdk_layout = false;
+  bool table_bounds = false;
+  bool wide_smem = false;
+  bool compact_half = false;
+  bool fixed_cbv = false;  // Promote only fixed-offset table loads.
+};
+void set_host_native_f16(bool supported) noexcept;
+[[nodiscard]] TranslationOptions translation_options();
 
 namespace detail {
 extern thread_local bool lane_pairs;
+extern thread_local std::optional<u32> table_cbv_limit;
 }
+// LARP_ROOT_CBV=1 enables up to four table views per stage. A pipeline
+// that exceeds the root budget can request a smaller, uncached variant.
+[[nodiscard]] u32 table_cbv_limit();
+template <class F>
+auto with_table_cbv_limit(u32 limit, F&& f) {
+  struct Restore {
+    std::optional<u32> before;
+    ~Restore() { detail::table_cbv_limit = before; }
+  } restore{detail::table_cbv_limit};
+  detail::table_cbv_limit = limit < resource::kTableCbvLimit ? limit : resource::kTableCbvLimit;
+  return f();
+}
+
 // Runs `f` with a console wave64 program lowered for waves of 64 that the
 // lane pairing then makes of the host's (host_uses_wave32 is false inside).
 template <class F>
@@ -135,6 +179,7 @@ struct HostShader {
   std::vector<StaticSampler> static_samplers;
   // Root CBVs, SRVs (raw buffers) and UAVs the shader reads: root parameter indices.
   std::vector<u8> root_cbvs;
+  std::vector<resource::TableCbv> table_cbvs;
   std::vector<u8> root_srvs;
   std::vector<u8> root_uavs;
   // Heap descriptors that can be selected from root state at bind time.

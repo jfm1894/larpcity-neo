@@ -91,6 +91,32 @@ u64 private_resident() {
   return static_cast<u64>(c.pagefile);
 }
 
+void graphics_present(bool on) {
+  if (CardClock* clock = current_card_clock()) {
+    const std::lock_guard lock(clock->lock);
+    graphics_present_at(clock->state, on, clock_now());
+  }
+}
+
+void graphics_frame() {
+  std::optional<GraphicsGaps> window;
+  if (CardClock* clock = current_card_clock()) {
+    const std::lock_guard lock(clock->lock);
+    window = graphics_frame_at(clock->state, clock_now());
+  } else {
+    // Even a failure to create the two clock fences should be visible.
+    static std::atomic<u64> last{clock_now()};
+    u64 before = last.load(std::memory_order_relaxed);
+    const u64 at = clock_now();
+    if (at >= before + 60'000'000 && last.compare_exchange_strong(before, at, std::memory_order_relaxed))
+      log_text(Level::Info, "larp_gpu::host", graphics_gap_text({}, false));
+  }
+  if (window) {
+    const bool watched = report_counters().card_clock_watched[0].load(std::memory_order_relaxed);
+    log_text(Level::Info, "larp_gpu::host", graphics_gap_text(*window, watched));
+  }
+}
+
 void card_clock_watch(CardClock& clock, usize queue) {
   const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   if (event == nullptr) {
@@ -127,25 +153,41 @@ void card_clock_held(CardClock& clock, usize queue) {
     }
   };
   const usize other = 1 - queue;
+  if (queue == 0) {
+    const std::lock_guard lock(clock.lock);
+    clock.state.gaps.watching = true;
+  }
   for (;;) {
-    std::pair<u64, u64> wait;
+    ClockWait wait;
     {
       std::unique_lock lock(clock.lock);
       const Idle noted;
-      clock.waits[queue].wait(lock, [&] { return !clock.state.waits[queue].empty(); });
+      clock.waits[queue].wait(lock, [&] {
+        const auto& pending = clock.state.waits[queue];
+        return !pending.empty() && (!pending.front().copy || pending.front().before < clock.state.sent[queue]);
+      });
       wait = clock.state.waits[queue].front();
       clock.state.waits[queue].pop_front();
     }
-    const auto [before, value] = wait;
-    reached(clock.fences[queue], before);
-    if (clock.host[other]->GetCompletedValue() >= value) continue;
+    ID3D12Fence* const dependency = wait.copy ? clock.copy : clock.host[other];
+    // Often the feeder finished before there was even a consumer. Avoid
+    // arming a graphics fence event for a dependency already satisfied.
+    if (wait.copy && dependency->GetCompletedValue() >= wait.value) continue;
+    reached(clock.fences[queue], wait.before);
+    if (dependency->GetCompletedValue() >= wait.value) continue;
     {
       const std::scoped_lock lock(clock.lock);
-      card_clock_held_from(clock.state, queue, clock_now());
+      if (wait.copy)
+        graphics_copy_at(clock.state, true, clock_now());
+      else
+        card_clock_held_from(clock.state, queue, clock_now());
     }
-    reached(clock.host[other], value);
+    reached(dependency, wait.value);
     const std::scoped_lock lock(clock.lock);
-    card_clock_held_until(clock.state, queue, clock_now());
+    if (wait.copy)
+      graphics_copy_at(clock.state, false, clock_now());
+    else
+      card_clock_held_until(clock.state, queue, clock_now());
   }
 }
 

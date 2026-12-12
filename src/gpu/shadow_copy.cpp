@@ -200,10 +200,18 @@ bool stale_page(const std::vector<u64>& copied, usize base, usize page, u64 writ
 }  // namespace
 
 void set_copy_hooks(const CopyHooks& hooks) noexcept { g_hooks = hooks; }
+const CopyHooks& copy_hooks() noexcept { return g_hooks; }
 
 void set_wide_hooks(const WideHooks& hooks) noexcept {
   g_frame_thread.store(hooks.frame_thread, std::memory_order_release);
   g_stall_doing.store(hooks.stall_doing, std::memory_order_release);
+}
+
+WideHooks wide_hooks() noexcept {
+  WideHooks h;
+  h.frame_thread = g_frame_thread.load(std::memory_order_acquire);
+  h.stall_doing = g_stall_doing.load(std::memory_order_acquire);
+  return h;
 }
 
 void wide_behind() noexcept { t_wide_behind = true; }

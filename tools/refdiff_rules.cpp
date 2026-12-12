@@ -560,9 +560,11 @@ std::string hex_of(std::span<const u8> b) {
 // Rust's shader cache (larp-gpu shader_cache.rs: `build`, `cached`), from the
 // Rust's own sources, to hold against the files a released build wrote. The
 // spec's lines: the container's file, the view heap's null slot, the end of
-// the title's slots, the host's widest wave, the package version, then the
-// files of `larp_shader::sources()` in its order and shader_cache.rs last.
-// The switches, the loop limit and LARP_SHADER_OPT are this process's.
+// the title's slots, the host's widest wave, the package version (not hashed
+// since Neo patch upstream/0106: the line stays, so specs keep their form),
+// then the files of `larp_shader::sources()` in its order and shader_cache.rs
+// last. The switches, the loop limit, LARP_SHADER_OPT and the host-NVIDIA
+// byte (upstream/0105; LARP_REFDIFF_HOST_NVIDIA=1) are this process's.
 int key_run(const char* spec) {
   bool ok = true;
   const std::vector<u8> text = file_bytes(spec, &ok);
@@ -590,11 +592,11 @@ int key_run(const char* spec) {
     build.update(source);
   }
   if (!ok) return 2;
-  build.update(lines[4].data(), lines[4].size());
   build.pod(em::loop_limit());
   build.pod(heap);
   build.pod(title);
   build.pod(static_cast<u8>(em::host_uses_wave32()));
+  build.pod(static_cast<u8>(em::host_nvidia()));
   for (const std::string_view name : larp::shader::kSwitches) {
     build.update(name.data(), name.size());
     build.update("=", 1);

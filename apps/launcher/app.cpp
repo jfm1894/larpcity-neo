@@ -143,6 +143,16 @@ void page_play(Build& b, const State& s, const Result<LaunchPlan>& plan) {
       if (!s.zip_text.empty()) b.mono(s.zip_text);
       break;
   }
+  // Where the game is: right under the Play button, so that a first start asks for it before anything else.
+  b.group("Game folder");
+  if (s.game_dir) b.fact("Folder", utf8(*s.game_dir));
+  else if (s.title)
+    b.text(std::format("Not chosen yet. Choose the folder your copy of the game is in, the one with {} in it. It "
+                       "is kept in game-dir.txt in this folder, which series-x.cmd and series-s.cmd read too.",
+                       utf8(s.title->program)));
+  if (!s.folder_said.empty()) b.banner(s.folder_said, s.folder_failed ? Tone::Warn : Tone::Good);
+  b.button("play:folder", s.game_dir ? "Choose another game folder…" : "Choose game folder…", s.run != Run::Running,
+           !s.game_dir);
   // The system check's advice, in a card.
   if (s.report) {
     const std::string recommended = recommended_mode(*s.report);
@@ -162,8 +172,6 @@ void page_play(Build& b, const State& s, const Result<LaunchPlan>& plan) {
   }
   b.button("play:pc", "Open This PC");
 
-  b.group("Game folder");
-  b.button("play:folder", "Choose game folder…", s.run != Run::Running);
   b.group("Options");
   b.pick(Kind::Segments, "play:console", "Console the game sees", {"Series X", "Series S"},
          s.console == Console::SeriesS ? 1 : 0,
@@ -442,6 +450,10 @@ ui::Sheet sheet_copy(const State& s) {
             std::format("Copy the shader cache ({})",
                         size_text(s.copy_facts.shaders_bytes + s.copy_facts.pipelines_bytes)),
             s.copy_with_cache, "Without it the first start builds the cache once, which can take 30 to 60 minutes.");
+  if (s.copy_plan.error.empty() && s.copy_facts.has_data && !s.copy_facts.here_data_empty)
+    b.check("copy:data", "Replace this folder's saves and settings with the Larp folder's", s.copy_replace_data,
+            "This folder has data of its own (the game was started here). It is not deleted: data\\ is renamed to "
+            "data-before-copy\\ first.");
   b.dim("The Larp folder is only read.");
   const bool anything = s.copy_plan.game_dir || s.copy_plan.data || s.copy_plan.controls || !s.copy_plan.cache_parts.empty();
   b.button("copy:go", "Copy", s.copy_plan.error.empty() && anything, true);
@@ -631,23 +643,43 @@ void App::set_setting(std::string_view key, std::string_view value) {
 }
 
 void App::choose_game_folder() {
-  if (!s.title) return;
+  if (!s.title) {
+    s.folder_failed = true;
+    s.folder_said = s.title_error;
+    return;
+  }
   const std::optional<Path> picked =
       pick_folder(window, L"The folder of your copy of the game (the one with " + s.title->program + L" in it)");
   if (!picked) return;
-  if (!is_file(*picked / s.title->program)) {
-    s.run = Run::Failed;
-    s.run_error = std::format("{} is not in {}; the game folder was left as it was", utf8(s.title->program), utf8(*picked));
-    return;
-  }
+  (void)use_game_folder(*picked);
+}
+
+Result<Path> App::use_game_folder(const Path& picked) {
+  const auto refused = [this](std::string why) -> Result<Path> {
+    s.folder_failed = true;
+    s.folder_said = why;
+    return fail(std::move(why));
+  };
+  if (!s.title) return refused(s.title_error);
+  const std::wstring& program = s.title->program;
+  // The folder picked, or the one meant when the picker was left a level off (a folder inside the game's, or
+  // the one above it).
+  const std::optional<Path> found = find_folder_with(picked, program, 2);
+  if (!found)
+    return refused(std::format("{} is not in {}, above it or in the folders in it. The game folder was left as it "
+                               "was: choose the folder that has {} in it.",
+                               utf8(program), utf8(picked), utf8(program)));
   // As configure.cmd writes it: the folder on the first line, UTF-8.
-  if (Result<void> done = write_file(s.root / L"game-dir.txt", "\xEF\xBB\xBF" + utf8(*picked) + "\r\n"); !done) {
-    s.run = Run::Failed;
-    s.run_error = done.error();
-    return;
-  }
-  if (s.run == Run::Failed) s.run = Run::Idle;
+  if (Result<void> done = write_file(s.root / L"game-dir.txt", "\xEF\xBB\xBF" + utf8(*found) + "\r\n"); !done)
+    return refused(std::format("The game folder could not be kept: {}.", done.error()));
   load();
+  // As Play and the package's launchers will read it.
+  if (!s.game_dir || *s.game_dir != *found || !s.have_title)
+    return refused(std::format("game-dir.txt was written but does not read back as {}.", utf8(*found)));
+  s.folder_failed = false;
+  s.folder_said = std::format("Game folder set: {}.", utf8(*found));
+  if (s.run == Run::Failed) s.run = Run::Idle;
+  return *found;
 }
 
 void App::start_game() {
@@ -714,16 +746,22 @@ void App::pick_copy_source() {
   const std::optional<Path> picked =
       pick_folder(window, L"Your regular Larp folder (the one with bin\\larp.exe, cache and data in it)");
   if (!picked) return;
-  s.copy_from = *picked;
+  use_copy_source(*picked);
+}
+
+void App::use_copy_source(const Path& picked) {
   s.copy = Busy::Yes;
   s.copy_said.clear();
-  background([from = *picked, here = s.root, reusable = s.cache_reusable]() -> std::function<void(App&)> {
+  background([picked, here = s.root, reusable = s.cache_reusable]() -> std::function<void(App&)> {
+    const Path from = copy_source_of(picked, here);
     const CopyFacts facts = copy_facts(from, here);
-    return [facts, reusable](App& app) {
+    return [from, facts, reusable](App& app) {
       app.s.copy = Busy::No;
+      app.s.copy_from = from;
       app.s.copy_facts = facts;
       app.s.copy_with_cache = true;
-      app.s.copy_plan = plan_copy(facts, reusable, true);
+      app.s.copy_replace_data = false;
+      app.s.copy_plan = plan_copy(facts, reusable, true, false);
       app.s.sheet = SheetKind::Copy;
     };
   });
@@ -917,9 +955,9 @@ void App::act(const ui::Action& action) {
     return;
   }
   if (id == "copy:pick") return pick_copy_source();
-  if (id == "copy:cache") {
-    s.copy_with_cache = action.index == 1;
-    s.copy_plan = plan_copy(s.copy_facts, s.cache_reusable, s.copy_with_cache);
+  if (id == "copy:cache" || id == "copy:data") {
+    (id == "copy:cache" ? s.copy_with_cache : s.copy_replace_data) = action.index == 1;
+    s.copy_plan = plan_copy(s.copy_facts, s.cache_reusable, s.copy_with_cache, s.copy_replace_data);
     return;
   }
   if (id == "copy:go") return start_copy();

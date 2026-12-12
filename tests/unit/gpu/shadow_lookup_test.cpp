@@ -136,3 +136,34 @@ TEST(gpu_shadow_lookup_owned_upload_queues_one_send) {
   CK(!sh::owned_sends_waiting());
   done();
 }
+
+namespace {
+int g_refused = 0;
+bool g_host = false;
+}  // namespace
+
+// shadow.rs's owned_copy: the title-buffer pool's buffer refused (poolheap::refused) only when there is a host that
+// did not make it; with none the Rust's closure returns at `host()?` first.
+TEST(gpu_shadow_lookup_owned_pool_refused_only_with_a_host) {
+  for (const int hosted : {0, 1, 2}) {
+    fresh();
+    auto h = sh::lookup_hooks();
+    g_refused = 0;
+    g_host = hosted == 1;
+    h.pool_buffer = [](usize, u64, void** heap, u64* offset) {
+      *heap = nullptr;
+      *offset = 0;
+      return true;
+    };
+    h.owned_title_buffer = [](u64, void*, u64) -> sh::HostRef { return nullptr; };
+    h.pool_refused = [] { ++g_refused; };
+    if (hosted != 2) h.host_present = [] { return g_host; };
+    sh::set_lookup_hooks(h);
+    constexpr u64 kStart = 0x5000'0000, kLen = 0x3000;
+    sh::register_buffer(1, kStart, kLen);
+    CK(sh::find(kStart, 16) == nullptr);
+    // No host: not refused; a host (or no answer, as before): refused once.
+    CK(g_refused == (hosted == 0 ? 0 : 1));
+    done();
+  }
+}

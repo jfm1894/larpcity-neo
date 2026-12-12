@@ -19,9 +19,10 @@
 
 #include "larp/core/log.h"
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 #include "larp/ffi/gpu_rust.h"
 #include "larp/ffi/gpu_rust_heap.h"
+#include "layer_cpp.h"
 #endif
 
 namespace larp::app::heap_events {
@@ -36,23 +37,23 @@ constexpr const char* kModule = "larp::heap_events";
 
 // ---- the feed ----
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 void rust_written(uptr address, usize len, Event event) {
-  larp_rs_heapfeed_written(address, len, static_cast<u8>(event));
+  LARP_RS(heapfeed_written)(address, len, static_cast<u8>(event));
 }
 void rust_cards_own(std::span<const Range> ranges) {
   static_assert(sizeof(Range) == sizeof(larp_rs_heap_range_t));
   std::vector<larp_rs_heap_range_t> own;
   own.reserve(ranges.size());
   for (const Range& r : ranges) own.push_back({r.from, r.to});
-  larp_rs_heapfeed_cards_own(own.data(), own.size());
+  LARP_RS(heapfeed_cards_own)(own.data(), own.size());
 }
 void rust_regions(std::span<const Region> regions) {
   std::vector<larp_rs_heap_region_t> named;
   named.reserve(regions.size());
   for (const Region& r : regions)
     named.push_back({reinterpret_cast<const uint8_t*>(r.name.data()), r.name.size(), r.from, r.to});
-  larp_rs_heapfeed_regions(named.data(), named.size());
+  LARP_RS(heapfeed_regions)(named.data(), named.size());
 }
 #if defined(LARP_DIAGNOSTICS) && defined(LARP_RUST_GPU_DIAGNOSTICS)
 void rust_table(usize place, uptr material, uptr table, u64 base, std::span<const u32> slots) {
@@ -61,14 +62,14 @@ void rust_table(usize place, uptr material, uptr table, u64 base, std::span<cons
 #endif
 
 constinit Feed g_feed{
-    .on = &larp_rs_heapfeed_on,
+    .on = [] { return LARP_RS(heapfeed_on)(); },
     .written = &rust_written,
     .cards_own = &rust_cards_own,
     .regions = &rust_regions,
-    .transient_pool = &larp_rs_heapfeed_transient_pool,
-    .flipped = &larp_rs_heapfeed_flipped,
-    .hooked = &larp_rs_heapfeed_hooked,
-    .frame_built = &larp_rs_reflex_frame_built,
+    .transient_pool = [](uptr from, uptr to) { LARP_RS(heapfeed_transient_pool)(from, to); },
+    .flipped = [] { LARP_RS(heapfeed_flipped)(); },
+    .hooked = [] { LARP_RS(heapfeed_hooked)(); },
+    .frame_built = [] { LARP_RS(reflex_frame_built)(); },
 #if defined(LARP_DIAGNOSTICS) && defined(LARP_RUST_GPU_DIAGNOSTICS)
     .table = &rust_table,
 #else

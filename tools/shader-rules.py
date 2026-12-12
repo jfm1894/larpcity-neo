@@ -9,7 +9,12 @@
 # larp at RELEASE (the submodule third_party/larp) whose emit folder has no
 # change and no file of its own. Anything else is refused, so that a table
 # never carries an entry the released source does not have.
-# Usage: python tools/shader-rules.py third_party/larp/crates/larp-shader/src/emit src/shader/emit
+# Usage: python tools/shader-rules.py third_party/larp/crates/larp-shader/src/emit src/shader/emit [series]
+#
+# With `series` (patches/rust/series.release), the hunks of LarpCity Neo's patches listed there that change
+# the data files read here (emit/by_hash/*.rs, emit/sites/table.rs) are applied, in the series' order, to a
+# copy of the released folder first, so the tables are the patched release's (today only upstream/0103's ten
+# lane-pair rows of by_hash/whole.rs). Hunks on other files are not looked at.
 import re
 import subprocess
 import sys
@@ -17,6 +22,7 @@ import sys
 RELEASE = "06c7b8573e2062678a3f8ee3e463ee9abffc2d48"
 
 src, out = sys.argv[1], sys.argv[2]
+series = sys.argv[3] if len(sys.argv) > 3 else None
 
 
 def released(folder):
@@ -42,6 +48,27 @@ def released(folder):
 
 if why := released(src):
     sys.exit(f"shader-rules: {src} is not the released larp source ({why}); nothing written")
+
+if series:
+    import os, shutil, tempfile
+
+    copy = tempfile.TemporaryDirectory(prefix="shader-rules-")
+    emit = os.path.join(copy.name, "crates", "larp-shader", "src", "emit")
+    shutil.copytree(src, emit)
+    here = os.path.dirname(os.path.abspath(series))
+    for entry in open(series, encoding="utf-8").read().splitlines():
+        entry = entry.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        done = subprocess.run(
+            ["git", "apply", "-p1",
+             "--include=crates/larp-shader/src/emit/by_hash/*",
+             "--include=crates/larp-shader/src/emit/sites/table.rs",
+             os.path.join(here, entry)],
+            cwd=copy.name, capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"shader-rules: {entry} does not apply to the data files: {done.stderr.strip()}; nothing written")
+    src = emit
 
 
 def split(line):

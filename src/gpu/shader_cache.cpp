@@ -246,6 +246,9 @@ std::vector<u8> encode(const HostShader& s) {
   word(out, static_cast<u32>(s.constant_reads.size()));
   for (const auto& read : s.constant_reads)
     for (const u32 v : read) word(out, v);
+  word(out, static_cast<u32>(s.table_cbvs.size()));
+  for (const auto& v : s.table_cbvs)
+    for (const u32 field : {u32{v.slot}, v.dword, v.end, v.computed}) word(out, field);
   word(out, static_cast<u32>(s.slot_views.size()));
   for (const auto& [slot, entry] : s.slot_views) {
     word(out, slot);
@@ -313,6 +316,13 @@ std::optional<HostShader> decode(std::span<const u8> bytes) {
     read[0] = r.byte_word();
     for (usize i = 1; i < 4; ++i) read[i] = r.word();
     if (r.ok) s.constant_reads.push_back(read);
+  }
+  const u32 count = r.word();
+  if (count > shader::resource::kTableCbvLimit) return std::nullopt;
+  for (u32 i = 0; r.ok && i < count; ++i) {
+    shader::resource::TableCbv v{r.byte_word(), r.word(), r.word(), r.word()};
+    if (v.end > shader::resource::kTableCbvBytes || (v.end == 0 && v.computed == 0)) return std::nullopt;
+    s.table_cbvs.push_back(v);
   }
   for (u32 n = r.word(); r.ok && n > 0; --n) {
     const u8 slot = r.byte_word();

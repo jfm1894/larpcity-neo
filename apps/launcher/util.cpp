@@ -161,6 +161,47 @@ bool is_empty_folder(const Path& path) noexcept {
   return it == std::filesystem::directory_iterator();
 }
 
+bool same_folder(const Path& a, const Path& b) noexcept {
+  if (a.empty() || b.empty()) return false;
+  std::error_code ec;
+  const bool same = std::filesystem::equivalent(a, b, ec);
+  return same && !ec;
+}
+
+std::optional<Path> find_folder_with(const Path& picked, const Path& inside, int depth, const Path& except) {
+  if (picked.empty() || inside.empty()) return std::nullopt;
+  if (is_file(picked / inside)) return picked;
+  for (Path up = picked.parent_path(); !up.empty(); up = up.parent_path()) {
+    if (is_file(up / inside)) return up;
+    if (up == up.parent_path()) break;  // a drive's root
+  }
+  constexpr usize kMostFolders = 4096;
+  usize looked = 0;
+  std::vector<Path> level{picked};
+  for (int d = 0; d < depth && !level.empty(); ++d) {
+    std::vector<Path> next;
+    for (const Path& folder : level) {
+      std::vector<Path> subs;
+      std::error_code ec;
+      for (std::filesystem::directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, ec),
+           end;
+           !ec && it != end; it.increment(ec)) {
+        std::error_code kind;
+        if (it->is_directory(kind) && !kind) subs.push_back(it->path());
+      }
+      std::sort(subs.begin(), subs.end());
+      for (const Path& sub : subs) {
+        if (++looked > kMostFolders) return std::nullopt;
+        if (same_folder(sub, except)) continue;
+        if (is_file(sub / inside)) return sub;
+        next.push_back(sub);
+      }
+    }
+    level = std::move(next);
+  }
+  return std::nullopt;
+}
+
 std::string size_text(u64 bytes) {
   if (bytes >= (u64{1} << 30)) return std::format("{:.1f} GB", static_cast<double>(bytes) / (1u << 30));
   if (bytes >= (u64{1} << 20)) return std::format("{} MB", bytes >> 20);

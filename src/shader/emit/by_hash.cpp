@@ -5,6 +5,8 @@
 
 #include "larp/shader/emit/emit.h"
 #include "larp/shader/emit/sites.h"
+#include "larp/shader/emit/scoped_digests.h"  // generated (tools/scoped_digests.cpp)
+#include "larp/shader/gfx10.h"
 
 namespace larp::shader::emit::by_hash {
 
@@ -158,15 +160,37 @@ void Feed::reg(ir::Reg r) noexcept {
   }
 }
 
+const ScopedDigests& scoped_digests() noexcept {
+  static_assert(generated::kScopedDigests.size() == kScopedCount);
+  return generated::kScopedDigests;
+}
+
+bool tag13_gate(const NativeProgram& program, bool host_wave32) noexcept {
+  if (!host_wave32 || !program.wave64) return false;
+  const auto* cs = std::get_if<ComputeIo>(&program.io);
+  // (the Rust's u32 product, which wraps as this one does)
+  return cs && cs->threads[0] * cs->threads[1] * cs->threads[2] > 32;
+}
+
 namespace detail {
 
 std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u64> key, u64 h) {
+  return rules_digest(program, key, h, host_uses_wave32(), scoped_digests());
+}
+
+std::array<u8, 32> rules_digest(const NativeProgram* program, std::optional<u64> key, u64 h, bool host_wave32,
+                                const ScopedDigests& scoped, std::vector<u64>* tags,
+                                const TranslationOptions* override_options) {
   Feed f;
   bool any = false;
+  const auto tag = [&](u64 t) {
+    f.u64_(t);
+    if (tags) tags->push_back(t);
+  };
   // The code table, by the code of the program translate builds from, on this host.
   if (program) {
     for (const Code* rule : code_rules(program->code)) {
-      f.u64_(1);
+      tag(1);
       f.usize_(rule->len);
       f.u64_(rule->fnv);
       f.usize_(rule->from);
@@ -179,7 +203,7 @@ std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u
   // The lowering rules, by the code's key.
   const Rules r = rules_of(key);
   if (r != Rules{}) {
-    f.u64_(2);
+    tag(2);
     f.bool_(r.swizzle_exec);
     f.list(r.unread.span(), [](Feed& g, const Unread& u) {
       g.usize_(u.join);
@@ -190,7 +214,7 @@ std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u
   }
   // The forms by hash.
   if (const auto rule = rule_of(h)) {
-    f.u64_(3);
+    tag(3);
     u64 n = 0;
     switch (*rule) {
       case Rule::WaveWide: n = 0; break;
@@ -205,7 +229,7 @@ std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u
   // The lowering lists.
   const Lowering l = lowering_of(h);
   if (l != Lowering{}) {
-    f.u64_(4);
+    tag(4);
     for (const bool on : {l.alike, l.halves, l.batch, l.counted, l.chosen_samplers}) f.bool_(on);
     if (l.own_barriers) {
       f.u64_(1);
@@ -223,15 +247,93 @@ std::array<u8, 32> rules_for_keyed(const NativeProgram* program, std::optional<u
     any = true;
   }
   if (idle_lds_reads_of(h)) {
-    f.u64_(5);
+    tag(5);
     any = true;
   }
   if (stripped_gone_of(h)) {
-    f.u64_(6);
+    tag(6);
     any = true;
   }
-  // (tag 7)
-  if (sites::feed(h, f)) any = true;
+  // (tag 7, and tag 11 for the scoped rayquery.rs and sites/plan.rs)
+  const bool has_site = sites::feed(h, f);
+  if (has_site) {
+    if (tags) tags->push_back(7);
+    tag(11);
+    f.bytes(scoped[kScopedRayquery]);
+    f.bytes(scoped[kScopedSitesPlan]);
+    any = true;
+  }
+  if (l.alike) {
+    tag(12);
+    f.bytes(scoped[kScopedAlike]);
+    any = true;
+  }
+  if (program && tag13_gate(*program, host_wave32)) {
+    tag(13);
+    f.bytes(scoped[kScopedOwnBits]);
+    any = true;
+  }
+  if (host_wave32 && rule_of(h) == Rule::LanePairs && (!program || (program->stage == HwStage::Cs && program->wave64))) {
+    tag(14);
+    f.bytes(scoped[kScopedPairs]);
+    any = true;
+  }
+  // By the code translate decodes (NativeProgram::patched_code; all three when there is none, or it cannot be
+  // patched: the Rust's would not return).
+  gfx10::CodeFeatures features = gfx10::CodeFeatures::all();
+  if (program) {
+    if (const auto code = program->patched_code()) features = gfx10::scan_features(*code);
+  }
+  if (features.bvh) {
+    tag(15);
+    f.bytes(scoped[kScopedIntersect]);
+    any = true;
+  }
+  if (features.perm_or_indexed_vgpr) {
+    tag(16);
+    f.bytes(scoped[kScopedPerm]);
+    any = true;
+  }
+  if (features.backward_branch || has_site) {
+    tag(17);
+    f.bytes(scoped[kScopedCounted]);
+    any = true;
+  }
+  const auto options = override_options ? *override_options : translation_options();
+  if (options.fixed_cbv) {
+    tag(21);
+    any = true;
+  }
+  if (options.sdk_layout) {
+    tag(24);
+    any = true;
+  }
+  if (options.convert_half) {
+    tag(23);
+    f.bool_(host_nvidia());
+    any = true;
+  }
+  if (options.table_bounds) {
+    tag(25);
+    any = true;
+  }
+  if (options.wide_smem) {
+    tag(22);
+    any = true;
+  }
+  if (options.compact_half) {
+    tag(20);
+    any = true;
+  }
+  if (options.fast_minmax || options.mesh_counts || options.native_f16) {
+    tag(options.native_f16 && options.supports_f16 ? 19 : 18);  // Revised half narrowing opcode.
+    f.bool_(options.fast_minmax);
+    if (options.fast_minmax) f.bool_(host_nvidia());
+    f.bool_(options.mesh_counts);
+    f.bool_(options.native_f16);
+    f.bool_(options.supports_f16);
+    any = true;
+  }
   return any ? f.finish() : kNoRules;
 }
 

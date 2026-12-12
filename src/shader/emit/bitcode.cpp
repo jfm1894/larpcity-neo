@@ -142,6 +142,11 @@ Ty Module::float_ty() {
   d.kind = TypeDef::Float;
   return ty(std::move(d));
 }
+Ty Module::half_ty() {
+  TypeDef d;
+  d.kind = TypeDef::Half;
+  return ty(std::move(d));
+}
 Ty Module::double_ty() {
   TypeDef d;
   d.kind = TypeDef::Double;
@@ -753,6 +758,9 @@ std::optional<std::vector<u8>> Module::write() const {
         break;
       case TypeDef::Float:
         w.record(3, {});
+        break;
+      case TypeDef::Half:
+        w.record(10, {});
         break;
       case TypeDef::Double:
         w.record(4, {});

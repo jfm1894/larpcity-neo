@@ -400,15 +400,80 @@ RangedEntries g_ranged;
 RangedEntries g_ranged_entries;
 
 // Which records name which entries of the placed table.
+using Records = std::unordered_map<u64, std::pair<u32, u32>, KeyHash>;
+using Places = std::map<u64, std::vector<std::pair<u32, u64>>>;
+// The records the map has buckets for from its start.
+constexpr usize kRecordsFirst = usize{1} << 14;
+// Nodes of each map kept, at most, for the entries given out next; a place's
+// node is kept only if its list never grew past kSpareEntries.
+constexpr usize kSpareMost = usize{1} << 13;
+constexpr usize kSpareEntries = 8;
 struct Named {
   // By the record's words: the entry and the generation it was given out at.
-  std::unordered_map<u64, std::pair<u32, u32>, KeyHash> by_record;
+  Records by_record;
   // By the address the view names: the entries given out there, with their
   // records' words.
-  std::map<u64, std::vector<std::pair<u32, u64>>> by_place;
+  Places by_place;
   std::vector<u32> free;
   // Entries never given out start here.
   u32 next = 0;
+  // Nodes `left` took out of the two maps, for `named` to put back under
+  // another key: no allocation at an entry given out after one ended. (A
+  // place's node here has an empty list.)
+  std::vector<Records::node_type> spare_records;
+  std::vector<Places::node_type> spare_places;
+
+  Named() {
+    by_record.reserve(kRecordsFirst);
+    spare_records.reserve(kSpareMost);
+    spare_places.reserve(kSpareMost);
+  }
+
+  // The record of words `key`, added now with no entry if there is none
+  // (true then): one lookup.
+  std::pair<Records::iterator, bool> add_record(u64 key) {
+    if (spare_records.empty()) return by_record.try_emplace(key);
+    Records::node_type node = std::move(spare_records.back());
+    spare_records.pop_back();
+    node.key() = key;
+    node.mapped() = std::pair<u32, u32>{};
+    auto put = by_record.insert(std::move(node));
+    // (Its room is there still: it was taken from there.)
+    if (!put.inserted) spare_records.push_back(std::move(put.node));
+    return {put.position, put.inserted};
+  }
+
+  // The record of words `key` is no more; its node is kept.
+  void drop_record(u64 key) {
+    Records::node_type node = by_record.extract(key);
+    if (!node.empty() && spare_records.size() < kSpareMost) spare_records.push_back(std::move(node));
+  }
+
+  // Entry `i` of record words `key` is given out at `at`: last of those
+  // there.
+  void add_place(u64 at, u32 i, u64 key) {
+    auto found = by_place.lower_bound(at);
+    if (found == by_place.end() || found->first != at) {
+      if (spare_places.empty()) {
+        found = by_place.try_emplace(found, at);
+      } else {
+        Places::node_type node = std::move(spare_places.back());
+        spare_places.pop_back();
+        node.key() = at;
+        found = by_place.insert(found, std::move(node));
+      }
+    }
+    found->second.emplace_back(i, key);
+  }
+
+  // A place's node taken out of the map, its entries ended: kept, its list
+  // emptied, for another place.
+  void keep_place(Places::node_type node) {
+    std::vector<std::pair<u32, u64>>& entries = node.mapped();
+    if (entries.capacity() > kSpareEntries || spare_places.size() >= kSpareMost) return;
+    entries.clear();
+    spare_places.push_back(std::move(node));
+  }
 };
 std::mutex g_named_mu;
 std::optional<Named> g_named;
@@ -1137,16 +1202,13 @@ void left(u64 start, u64 end) {
   const std::lock_guard lock(g_named_mu);
   if (!g_named) return;
   Named& named = *g_named;
-  std::vector<u64> places;
-  for (auto it = named.by_place.lower_bound(start); it != named.by_place.end() && it->first < end; ++it)
-    places.push_back(it->first);
-  for (const u64 place : places) {
-    const auto at = named.by_place.find(place);
-    if (at == named.by_place.end()) continue;
-    const std::vector<std::pair<u32, u64>> entries = std::move(at->second);
-    named.by_place.erase(at);
-    for (const auto& [i, key] : entries) {
-      named.by_record.erase(key);
+  // The places in [start, end), in their order; each out of the map before
+  // its entries end (nothing below looks at the places).
+  auto it = named.by_place.lower_bound(start);
+  while (it != named.by_place.end() && it->first < end) {
+    Places::node_type node = named.by_place.extract(it++);
+    for (const auto& [i, key] : node.mapped()) {
+      named.drop_record(key);
       if (Entry* const e = g_placed_table.made(i)) {
         // The generation first: a making that stores its view after this
         // looks at it again and clears what it stored (take_entry).
@@ -1157,6 +1219,7 @@ void left(u64 start, u64 end) {
       named.free.push_back(i);
       count(detail::kNNamedEnded);
     }
+    named.keep_place(std::move(node));
   }
 }
 
@@ -1526,27 +1589,39 @@ std::optional<std::pair<u32, u32>> named(u64 key, u64 place) {
   const std::lock_guard lock(g_named_mu);
   if (!g_named) g_named.emplace();
   Named& n = *g_named;
-  if (const auto found = n.by_record.find(key); found != n.by_record.end()) {
+  // Found, or added with no entry yet: one lookup.
+  const std::pair<Records::iterator, bool> put = n.add_record(key);
+  if (!put.second) {
     count(kNNamedAgain);
-    return found->second;
+    return put.first->second;
   }
-  u32 i = 0;
-  if (!n.free.empty()) {
+  // Until it has its entry the record is none: taken out again if no entry
+  // can be given (the table is full).
+  struct Undo {
+    Records* records;
+    Records::iterator at;
+    bool keep = false;
+    ~Undo() {
+      if (!keep) records->erase(at);
+    }
+  };
+  Undo undo{&n.by_record, put.first};
+  const bool again = !n.free.empty();
+  u32 i = n.next;
+  if (again) {
     i = n.free.back();
     n.free.pop_back();
-  } else {
-    i = n.next;
-    if (g_placed_table.entry(i) == nullptr) return std::nullopt;
-    n.next += 1;
   }
   Entry* const e = g_placed_table.entry(i);
   if (e == nullptr) return std::nullopt;
+  if (!again) n.next += 1;
   // (Moved under this lock alone, here and in `left`: 1 at the first.)
   u32 generation = e->generation.load(std::memory_order_acquire);
   if (generation < 1) generation = 1;
   e->generation.store(generation, std::memory_order_release);
-  n.by_record.insert_or_assign(key, std::pair<u32, u32>{i, generation});
-  n.by_place[place].emplace_back(i, key);
+  put.first->second = std::pair<u32, u32>{i, generation};
+  undo.keep = true;
+  n.add_place(place, i, key);
   count(kNNamed);
   return std::pair<u32, u32>{i, generation};
 }

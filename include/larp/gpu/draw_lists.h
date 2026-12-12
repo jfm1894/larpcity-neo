@@ -204,13 +204,40 @@ struct StandAt {
   u32 title_null = 0;
 };
 
+// Whether a list can be built from the list before it (stand): the layout,
+// read now, names the same entries in the same order (each its index and
+// class), and the list before holds a record for each. The last is the
+// list's own invariant, and a list that breaks it is built whole: a build
+// from it would read and write records it does not have (Neo patch 0008,
+// upstream #3844).
+[[nodiscard]] inline bool names_the_same(std::span<const u32> entries, std::span<const u32> before,
+                                         usize records) noexcept {
+  constexpr u32 kShape = kTableIndex | u32{3} << kTableClassShift;
+  if (entries.size() != before.size() || records != entries.size()) return false;
+  for (usize i = 0; i < entries.size(); ++i) {
+    if (((entries[i] ^ before[i]) & kShape) != 0) return false;
+  }
+  return true;
+}
+
+// Whether the words of the list before, and the places of their entries,
+// are sized as a whole build sizes them for a table of `count` slots (a
+// word and a place for each slot, one of each for an empty table). A build
+// from the list before reads and writes both by an entry's index, so a
+// list whose sizes are others is built whole, as one short of records is.
+[[nodiscard]] constexpr bool sized_for(u32 count, usize words, usize at) noexcept {
+  return words == static_cast<usize>(std::max<u32>(count, 1)) && at == words;
+}
+
 // stand: makes `built` the list of the view table `s.table` for a bind by a
 // stage that reads `reads` (draw.rs's State::stand; see there). False (the
 // list not made) if the description gives no layout, an entry needs a single
 // slot and none is free, or there is no scratch memory. `a`: writes(i),
 // entries(described, out), record(handle), bytes_word(handle),
 // list_entry(title, handle, kind, read, kept), read_entry(title, word,
-// handle, kind), put(words), add(counter, by).
+// handle, kind), put(words), add(counter, by); and, where `a` has it,
+// short_before(entries, records, words, at, count): the list before was
+// short of a record, a word or a place (said once by the layer's).
 template <class A>
 [[nodiscard]] bool stand_by(A& a, const StandAt& s, const Reads& reads, Built& built) {
   const u64 writes = s.described.kind == Described::Kind::Persistent ? a.writes(static_cast<u32>(s.described.value)) : 0;
@@ -235,14 +262,18 @@ template <class A>
     const std::optional<u32> counted = a.entries(s.described, built.entries);
     if (!counted) return false;
     const u32 count = *counted;
-    constexpr u32 kShape = kTableIndex | u32{3} << kTableClassShift;
-    if (from_before) {
-      from_before = count == built.count && built.entries.size() == built.before.size();
-      for (usize i = 0; from_before && i < built.entries.size(); ++i) {
-        from_before = ((built.entries[i] ^ built.before[i]) & kShape) == 0;
+    if (from_before && built.entries.size() == built.before.size() &&
+        (built.records.size() != built.entries.size() || !sized_for(count, built.words.size(), built.at.size()))) {
+      // (Issue 3844: such a build wrote a record past the end.)
+      if constexpr (requires { a.short_before(usize{}, usize{}, usize{}, usize{}, u32{}); }) {
+        a.short_before(built.entries.size(), built.records.size(), built.words.size(), built.at.size(), count);
       }
     }
+    from_before = from_before && count == built.count &&
+                  names_the_same(built.entries, built.before, built.records.size()) &&
+                  sized_for(count, built.words.size(), built.at.size());
     if (!from_before) {
+      built.constants.clear();
       built.words.assign(std::max<u32>(count, 1), s.title_null);
       built.at.assign(built.words.size(), 0);
       built.records.assign(built.entries.size(), std::nullopt);
@@ -291,6 +322,8 @@ template <class A>
         if (!got) return false;
         entry = *got;
       }
+      if (entry.constants.size) built.constants.insert_or_assign(k, std::move(entry.constants));
+      else if (from_before) built.constants.erase(k);
       changed |= entry.word != built.words[k];
       built.words[k] = entry.word;
       built.at[k] = static_cast<u16>(i + 1);
@@ -336,6 +369,9 @@ template <class A>
         built.made = false;
         return false;
       }
+      // A kept Place reuses its allocation. Other entries replace it.
+      if (entry->constants.size) built.constants.insert_or_assign(k, entry->constants);
+      else if (!kept || kept->first != Own::Place || entry->own != Own::Place) built.constants.erase(k);
       changed |= entry->word != word;
       built.words[k] = entry->word;
       built.entries[i] = walked(e, *entry);

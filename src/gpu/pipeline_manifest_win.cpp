@@ -52,6 +52,35 @@ constexpr std::array<std::string_view, 15> kRuntimeOnly = {
 // Nor do those with these prefixes.
 constexpr std::array<std::string_view, 2> kRuntimeOnlyPrefixes = {"LARP_PRELOAD_", "LARP_LOG_"};
 
+// LarpCity Neo (common/0006, pipeline/manifest/neo_runtime.rs of the patched release): variables that change no
+// pipeline description, beside kRuntimeOnly, so the warm manifest of one start is read by the next. Neo's
+// launchers and larp.exe's start set more LARP_ variables than the release's launchers did: the data folder, the
+// frame-rate cap, and the choices of the layer's menu put in the environment at each start. None of them reaches
+// a pipeline's description: they are input, display, logging and Neo's own runtime switches.
+constexpr std::array<std::string_view, 13> kNeoRuntimeNames = {
+    "LARP_DATA_DIR",
+    "LARP_FRAME_RATE",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_PERF_OVERLAY",
+    "LARP_NO_ADVISOR",
+    "LARP_DISPLAY_MODE",
+    "LARP_STRETCH",
+    "LARP_TRAINER",
+    "LARP_MINIDUMP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_ASYNC_PIPELINES",
+};
+// Prefixes: the pad's triggers, light bar and haptics, the panel's place and looks, and Neo's own switches.
+constexpr std::array<std::string_view, 3> kNeoRuntimePrefixes = {"LARP_DS_", "LARP_PANEL_", "LARP_NEO_"};
+
+// Whether the variable `key` (upper case) is one of Neo's runtime-only ones.
+bool neo_runtime_only(std::string_view key) {
+  return std::ranges::find(kNeoRuntimeNames, key) != kNeoRuntimeNames.end() ||
+         std::ranges::any_of(kNeoRuntimePrefixes, [&](std::string_view prefix) { return key.starts_with(prefix); });
+}
+
 // The words LARP_WARM_MANIFEST takes.
 constexpr std::array<std::string_view, 9> kWords = {"0", "off", "false", "no", "1", "on", "true", "yes", "verify"};
 
@@ -97,9 +126,11 @@ void append_le(std::vector<u8>& out, T v) {
 
 // The settings a translation runs with, as the shader cache's identity takes
 // them in: the loop limit, the view heap's null slot and the end of the
-// title's slots there, whether the host runs waves of 32, the clean-up passes
+// title's slots there, whether the host runs waves of 32, whether the host is
+// NVIDIA's (shader::emit::host_nvidia), the clean-up passes
 // and every switch a translation reads, by name whatever their prefix; the
-// sources and the package version are in the executable's hash. An input
+// sources are in the executable's hash (the package version is not part of
+// the shader cache's identity since Neo patch upstream/0106). An input
 // added to the shader cache's `build` is to be added here.
 std::array<u8, 32> translation_settings() {
   Blake3 hash;
@@ -111,7 +142,11 @@ std::array<u8, 32> translation_settings() {
   hash.pod(descriptor::view_title_limit());
   const auto& translator = shader_cache::translator_hooks();
   hash.pod(u8{translator.host_uses_wave32 != nullptr && translator.host_uses_wave32()});
+  hash.pod(u8{shader::emit::host_nvidia()});
   hash.pod(shader::emit::shader_opt());
+  if (const auto options = shader::emit::translation_options(); options.native_f16) {
+    hash.pod(static_cast<u8>(options.supports_f16));
+  }
   hash.pod(u64{shader::kSwitches.size()});
   for (const std::string_view name : shader::kSwitches) {
     hash.pod(u64{name.size()});
@@ -516,6 +551,7 @@ bool affects_blobs(std::string_view key) {
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
   if (!upper.starts_with("LARP_") && !upper.starts_with("VKD3D_")) return false;
   if (std::ranges::find(kRuntimeOnly, std::string_view(upper)) != kRuntimeOnly.end()) return false;
+  if (neo_runtime_only(upper)) return false;
   return !std::ranges::any_of(kRuntimeOnlyPrefixes, [&](std::string_view prefix) { return upper.starts_with(prefix); });
 }
 

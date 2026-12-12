@@ -1,7 +1,6 @@
 // Switches of the layer's optimizations of CPU overhead, read from the
-// environment (port of larp-gpu perf_flags.rs). Every optimization is on by
-// default; <FLAG>=0 or <FLAG>=off turns it off, to compare with and without
-// it with no rebuild. Each is read once and said once in the log.
+// environment (port of larp-gpu perf_flags.rs). Unless marked opt-in, each
+// defaults on and accepts 0 or off to disable. Read and logged once.
 #pragma once
 
 #include <optional>
@@ -29,6 +28,13 @@ namespace larp::gpu::perf_flags {
 [[nodiscard]] bool opt_release_held();
 // LARP_OPT_SKIP_UNTOUCHED_LISTS: skip submitting untouched title command lists.
 [[nodiscard]] bool opt_skip_untouched_lists();
+// LARP_OPT_COPY_FEEDER: the fed heap's copies sent between submissions by a thread of their own.
+[[nodiscard]] bool opt_copy_feeder();
+// Opt-in (1 or on): signal the last copy list before CPU cleanup, and
+// amortize moving the backlog when the feeder takes a prefix.
+[[nodiscard]] bool opt_early_copy_signal();
+[[nodiscard]] bool opt_feed_cursor();
+[[nodiscard]] bool opted_in(std::optional<std::string_view> value) noexcept;
 
 // For tests: a switch's answer whatever the environment says (0 off, 1 on;
 // none: what the environment said). Not for the title's threads.
@@ -39,6 +45,9 @@ enum class Flag : u8 {
   OptListReuse,
   OptReleaseHeld,
   OptSkipUntouchedLists,
+  OptCopyFeeder,
+  OptEarlyCopySignal,
+  OptFeedCursor,
   Count,
 };
 namespace detail {

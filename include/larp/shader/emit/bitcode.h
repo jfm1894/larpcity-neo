@@ -86,6 +86,7 @@ enum class Cast : u8 {
   FpToSi = 4,
   UiToFp = 5,
   SiToFp = 6,
+  FpTrunc = 7,
   Bitcast = 11,
 };
 
@@ -154,7 +155,7 @@ struct Md {
 
 // The module's own records; the passes over a module (opt, pairs) read them.
 struct TypeDef {
-  enum Kind : u8 { Void, Int, Float, Double, Ptr, Struct, Array, Func };
+  enum Kind : u8 { Void, Int, Float, Double, Ptr, Struct, Array, Func, Half };
   Kind kind = Void;
   // Int: bits. Ptr: address space. Array: length.
   u32 n = 0;
@@ -280,6 +281,7 @@ struct Usage {
   bool heap_samplers = false;
   // A 64-bit atomic.
   bool atomic64 = false;
+  bool native16 = false;
   friend constexpr bool operator==(const Usage&, const Usage&) = default;
 };
 }  // namespace opt
@@ -390,6 +392,7 @@ class Module {
   Ty void_ty();
   Ty int_ty(u32 bits);
   Ty float_ty();
+  Ty half_ty();
   Ty double_ty();
   Ty ptr(Ty to);
   Ty ptr_in(Ty to, u32 space);

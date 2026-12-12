@@ -55,6 +55,23 @@ struct Instruction {
 // Decodes every instruction reachable from offset 0, sorted by offset.
 [[nodiscard]] std::expected<std::vector<Instruction>, IsaError> decode(std::span<const u8> code);
 
+// Optional translation subsystems a program's GFX10 code calls for (gfx10/mod.rs CodeFeatures, Neo patch
+// upstream/0108): by_hash::rules_for keys a program's translation on the Rust source text of each it has.
+struct CodeFeatures {
+  bool bvh = false;                   // image_bvh* (emit/intersect.rs)
+  bool perm_or_indexed_vgpr = false;  // v_perm_b32, v_movrel* (emit/lower/perm.rs)
+  bool backward_branch = false;       // a jump or branch back, or s_setpc_b64 (emit/counted.rs)
+
+  [[nodiscard]] static constexpr CodeFeatures all() noexcept { return {true, true, true}; }
+  [[nodiscard]] constexpr bool is_all() const noexcept { return bvh && perm_or_indexed_vgpr && backward_branch; }
+  friend bool operator==(const CodeFeatures&, const CodeFeatures&) = default;
+};
+
+// The features of `code`, by decode's walk (ended early once all are found); fail-closed: all() when the code
+// does not decode. s_setpc_b64 counts as a backward branch: the walk can reach it before the s_getpc_b64 and add
+// that make it a far jump, where ir::build, over the whole sorted list, may make it a loop's edge.
+[[nodiscard]] CodeFeatures scan_features(std::span<const u8> code);
+
 // Where execution goes after an instruction.
 struct Flow {
   enum Kind : u8 { Next, Stop, Jump, Branch } kind = Next;

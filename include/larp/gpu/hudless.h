@@ -100,6 +100,7 @@ struct HudlessHooks {
   void (*host_list_hold)(const list::HostList* host_list, std::shared_ptr<void> object) = nullptr;
 };
 void set_hudless_hooks(const HudlessHooks& hooks) noexcept;
+[[nodiscard]] HudlessHooks hudless_hooks() noexcept;
 
 namespace detail {
 // Whether a LARP_FG_HUDLESS value switches the capture off.

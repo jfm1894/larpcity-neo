@@ -103,8 +103,23 @@ struct Atom {
 
 namespace detail {
 struct Lanes;
-struct Hash3 {
-  usize operator()(const std::tuple<u32, u32, u32>& k) const noexcept;
+// Append-only BDD tables. A slot fits three full identifiers and a
+// result in 16 bytes. No reference survives recursive insertion.
+class BoolTable {
+ public:
+  [[nodiscard]] std::optional<Bool> find(u32 a, u32 b, u32 c) const noexcept;
+  void insert(u32 a, u32 b, u32 c, Bool result);
+
+ private:
+  static constexpr u32 kEmpty = 0xffff'ffffu;
+  struct Slot {
+    u32 a, b, c;
+    Bool result{kEmpty};
+  };
+  static_assert(sizeof(Slot) == 16);
+  [[nodiscard]] usize index(u32 a, u32 b, u32 c) const noexcept;
+  std::vector<Slot> slots_;
+  usize used_ = 0;
 };
 struct HashAtom {
   usize operator()(const Atom& a) const noexcept;
@@ -197,8 +212,8 @@ class Bools {
   static constexpr u32 kTerminal = 0xFFFF'FFFF;
 
   std::vector<Node> nodes_;  // nodes 0 and 1 are the constants
-  std::unordered_map<std::tuple<u32, u32, u32>, Bool, detail::Hash3> unique_;
-  std::unordered_map<std::tuple<u32, u32, u32>, Bool, detail::Hash3> memo_;
+  detail::BoolTable unique_;
+  detail::BoolTable memo_;
   std::vector<Atom> atoms_;
   std::vector<usize> born_;  // reverse-postorder index of the block that defines each atom
   std::unordered_map<Atom, u32, detail::HashAtom> ids_;

@@ -579,6 +579,7 @@ std::optional<std::pair<V, V>> Lower::table_constants(const resource::Source& sr
 // buffer `h` (`table_constants`), as the load's result: four
 // floats to read as integers.
 V Lower::constants_row(V h, V at, u32 row) {
+  if (x_.options.table_bounds) return s_.table_row(cur_, h, at, row);
   const usize c = cur_;
   const V k = s_.m.i32_const(row << 4);
   const V byte = s_.m.bin(c, Bin::Add, at, k);
@@ -1028,6 +1029,9 @@ V Lower::heap_index(resource::Site load, u8 first, bool sampler) {
 // (`shader::view_title_limit`, a null slot).
 V Lower::heap_slot(RootType root, V addr, bool sampler) {
   const usize c = cur_;
+  if (x_.options.table_bounds && !sampler && root == RootType::Table) {
+    return as_int(s_.m.extract(c, s_.table_slot(c, addr), 0));
+  }
   const V shift = s_.m.i32_const(sampler ? 4 : 5);
   const V index = s_.m.bin(c, Bin::LShr, addr, shift);
   if (sampler) {

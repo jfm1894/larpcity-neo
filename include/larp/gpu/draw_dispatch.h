@@ -40,6 +40,10 @@ namespace larp::gpu::draw {
 
 // indirect.rs's PART: the most groups the host runs in one dimension.
 inline constexpr u32 kPart = 65'535;
+// indirect.rs's SPLIT and PART_BYTES: the parts a clamped dispatch record
+// goes out in, and the bytes of one part's record.
+inline constexpr u32 kSplit = 2;
+inline constexpr u64 kPartBytes = 12;
 // The most groups of a mesh dispatch (D3D12's limit).
 inline constexpr u32 kMeshMost = 65'535;
 

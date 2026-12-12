@@ -123,7 +123,7 @@ void md5_block(std::array<u32, 4>& state, const u8* block) noexcept {
 }
 }  // namespace
 
-std::vector<u8> signature(std::span<const SigElement> elements, bool input) {
+std::vector<u8> signature(std::span<const SigElement> elements, bool input, bool sdk) {
   std::vector<u8> out;
   put32(out, static_cast<u32>(elements.size()));
   put32(out, 8);
@@ -154,6 +154,8 @@ std::vector<u8> signature(std::span<const SigElement> elements, bool input) {
   std::ranges::stable_sort(order, [&](usize x, usize y) {
     const SigElement& a = elements[x];
     const SigElement& b = elements[y];
+    // The SDK keeps declaration order for elements packed into the same row.
+    if (sdk) return a.row.value_or(kNoRow) < b.row.value_or(kNoRow);
     return std::pair{a.row.value_or(kNoRow), a.col} < std::pair{b.row.value_or(kNoRow), b.col};
   });
   for (const usize i : order) {
@@ -182,7 +184,7 @@ u64 mesh_output_bytes(std::span<const SigElement> vertex, std::span<const SigEle
   return 4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives));
 }
 
-std::vector<u8> psv(const Psv& p) {
+std::vector<u8> psv(const Psv& p, bool sdk) {
   const u32 in_vectors = vectors(p.inputs);
   const u32 out_vectors = vectors(p.outputs);
   std::vector<u8> out;
@@ -252,7 +254,9 @@ std::vector<u8> psv(const Psv& p) {
       if (e.kind == 0) {
         std::vector<u8> needle(e.name.begin(), e.name.end());
         needle.push_back(0);
-        if (const auto at = find(strings, needle)) {
+        // Validator 1.6 expects one string per arbitrary semantic,
+        // even for repeated names with different semantic indices.
+        if (const auto at = sdk ? std::nullopt : find(strings, needle)) {
           name = *at;
         } else {
           strings.insert(strings.end(), needle.begin(), needle.end());

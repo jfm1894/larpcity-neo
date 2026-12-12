@@ -341,6 +341,73 @@ void Lower::write_half(const ir::Inst& inst, V x, std::optional<V> guard) {
   write_placed(inst, Reg::v(reg), r, guard);
 }
 
+bool Lower::use_native_half(const gfx10::Valu& v) const {
+  return !x_.options.convert_half && x_.options.native_f16 && x_.options.supports_f16 && mode16_ == u8{0} && !v.clamp &&
+         v.omod == 0 && !emit::detail::lane_pairs;
+}
+
+// Inputs are exact widenings (including source modifiers). Branch before doing
+// any narrow arithmetic. Never use a half NaN, infinity or subnormal, or allow
+// a nonzero result below 2^-14. The slow arm keeps the original NaN payload,
+// denormal and overflow handling, including FMad's two roundings.
+V Lower::half_arithmetic(std::string_view op, V a, V b, std::optional<V> acc) {
+  if (op == "subrev_f16") std::swap(a, b);
+  const Bin bin = op == "add_f16" ? Bin::Add : op == "mul_f16" ? Bin::Mul : Bin::Sub;
+  auto& m = s_.m;
+  const auto k = [&](u32 x) { return m.i32_const(x); };
+  const auto mag = [&](V f) { return m.bin(cur_, Bin::And, as_int(f), k(0x7fff'ffff)); };
+  // Add/sub operands >= 2^-4 are multiples of 2^-14. Multiplication
+  // needs only 2^-7. Limit magnitudes to < 128 to avoid overflow.
+  const auto in_range = [&](V x, u32 lower) {
+    const V offset = m.bin(cur_, Bin::Sub, x, k(lower));
+    return m.cmp(cur_, pred::kIult, offset, k(0x4300'0000 - lower));
+  };
+  const V x = mag(a);
+  const V y = mag(b);
+  const u32 lower = acc ? 0x3e80'0000 : bin == Bin::Mul ? 0x3c00'0000 : 0x3d80'0000;
+  const V ok_a = in_range(x, lower);
+  const V ok_b = in_range(y, lower);
+  V safe = m.bin(cur_, Bin::And, ok_a, ok_b);
+  if (acc) {
+    // For FMad insist on an exactly representable half product. A
+    // power-of-two factor and both inputs >= 1/4 give that, with
+    // product >= 1/16. Fused and split execution then agree.
+    const auto power = [&](V t) {
+      const V frac = m.bin(cur_, Bin::And, t, k(0x7f'ffff));
+      return m.cmp(cur_, pred::kEq, frac, k(0));
+    };
+    const V pa = power(x);
+    const V pb = power(y);
+    const V exact = m.bin(cur_, Bin::Or, pa, pb);
+    const V ok_c = in_range(mag(*acc), 0x3d80'0000);
+    safe = m.bin(cur_, Bin::And, safe, m.bin(cur_, Bin::And, exact, ok_c));
+  }
+
+  const usize fast = m.new_block();
+  const usize slow = m.new_block();
+  const usize join = m.new_block();
+  m.terminate(cur_, Term::cond_br(safe, fast, slow));
+  s_.flags |= flags::kNative16;
+  const auto half = m.half_ty();
+  const auto narrow = [&](V f) { return m.cast(fast, Cast::FpTrunc, f, half); };
+  const V ha = narrow(a);
+  const V hb = narrow(b);
+  const V h = acc ? s_.op(fast, "tertiary.f16", Attr::ReadNone, half, 46, {ha, hb, narrow(*acc)})
+                  : m.bin(fast, bin, ha, hb);
+  const V bits = m.cast(fast, Cast::Bitcast, h, m.int_ty(16));
+  const V result = m.cast(fast, Cast::ZExt, bits, s_.t.i32);
+  m.terminate(fast, Term::br(join));
+
+  cur_ = slow;
+  const V wide = acc ? fmad(a, b, *acc) : m.bin(slow, bin, a, b);
+  const V fallback = f16_narrow(wide);
+  m.terminate(slow, Term::br(join));
+  cur_ = join;
+  const V phi = m.phi(join, s_.t.i32);
+  m.set_phi(phi, {{result, fast}, {fallback, slow}});
+  return phi;
+}
+
 // 16-bit operations, computed in f32 or i32: f16 sums, differences and
 // products are exact there and round once to f16 (f32 has the 2 x 11 +
 // 2 bits that make double rounding harmless); false if `name` is none.
@@ -386,6 +453,11 @@ void Lower::valu16_op(const ir::Inst& inst, std::string_view name, std::optional
     const V a = half_fsrc(inst, 0);
     const V b = half_fsrc(inst, 1);
     V r{};
+    if (use_native_half(v) && name != "v_max_f16" && name != "v_min_f16") {
+      const V h = half_arithmetic(name.substr(2), a, b, std::nullopt);
+      write_half(inst, h, guard);
+      return;
+    }
     if (name == "v_add_f16") {
       r = s_.m.bin(c, Bin::Add, a, b);
     } else if (name == "v_sub_f16") {
@@ -422,6 +494,11 @@ void Lower::valu16_op(const ir::Inst& inst, std::string_view name, std::optional
     }
     V r{};
     if (name == "v_fma_f16" || name == "v_fmac_f16" || name == "v_mad_f16" || name == "v_mac_f16") {
+      if (use_native_half(v) && (name == "v_fma_f16" || name == "v_fmac_f16")) {
+        const V h = half_arithmetic("fma_f16", a, b, acc);
+        write_half(inst, h, guard);
+        return;
+      }
       // shortcut: fused f16 multiply-adds as FMad in f32 (the
       // product is exact; the sum rounds twice).
       r = fmad(a, b, acc);
@@ -660,7 +737,7 @@ void Lower::packed16(const ir::Inst& inst, std::string_view op, std::optional<V>
   if (v.omod != 0 || (!float_ && (v.clamp || v.neg != 0 || v.neg_hi != 0))) {
     fail("modifiers on a packed integer operation");
   }
-  const usize c = cur_;
+  usize c = cur_;
   const bitcode::Ty f32t = s_.t.f32;
   std::vector<V> halves;
   for (const bool high : {false, true}) {
@@ -680,7 +757,10 @@ void Lower::packed16(const ir::Inst& inst, std::string_view op, std::optional<V>
       }
     }
     V r{};
-    if (float_) {
+    if (float_ && use_native_half(v) && op != "max_f16" && op != "min_f16") {
+      r = half_arithmetic(op, xs[0], xs[1], n == 3 ? std::optional<V>(xs[2]) : std::nullopt);
+      c = cur_;
+    } else if (float_) {
       V f{};
       if (op == "add_f16") {
         f = s_.m.bin(c, Bin::Add, xs[0], xs[1]);

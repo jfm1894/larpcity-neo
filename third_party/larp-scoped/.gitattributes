@@ -1,0 +1,3 @@
+# The patched release's copies of the eight scoped larp-shader sources (CMakeLists.txt, larp_scoped_digests): their
+# BLAKE3 is the Rust's, so their bytes stay as the release has them (LF), whatever core.autocrlf says.
+* -text

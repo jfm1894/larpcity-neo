@@ -1,0 +1,276 @@
+// host.rs's Deferred and HostList's deferral (gpu-host-9b1): see host_defer.h.
+#include "larp/gpu/host_defer.h"
+
+#include <atomic>
+#include <mutex>
+
+#include "larp/gpu/host_list.h"
+#include "larp/gpu/host_report.h"
+#include "larp/gpu/host_scratch.h"
+
+namespace larp::gpu::host {
+
+void real_add_ref_unknown(IUnknown* object);
+void real_release_unknown(IUnknown* object);
+
+namespace {
+
+std::atomic<const DeferCalls*> g_calls{nullptr};
+
+std::array<std::atomic<u64>, 8>& alive() { return report_counters().alive; }
+
+// Reuse for a vector: its elements go in their order; the capacity is kept unless its bytes pass kKeepBytes.
+template <class T>
+void reuse(std::vector<T>& v) {
+  std::vector<T> gone;
+  gone.swap(v);
+  for (T& e : gone) {
+    T dead = std::move(e);
+    (void)dead;
+  }
+  if (gone.capacity() > kKeepBytes / sizeof(T)) return;
+  gone.clear();
+  v.swap(gone);
+}
+
+// Reuse for a map or set: the buckets' bytes stand for the Rust's capacity.
+template <class S>
+void reuse_hashed(S& s) {
+  if (s.bucket_count() > kKeepBytes / sizeof(typename S::value_type)) {
+    S fresh;
+    s.swap(fresh);
+  } else {
+    s.clear();
+  }
+}
+
+// Reuse for a vector of references: each released in order, then as reuse.
+template <class T, class F>
+void reuse_released(std::vector<T>& v, F release) {
+  std::vector<T> gone;
+  gone.swap(v);
+  for (const T& e : gone) release(e);
+  if (gone.capacity() > kKeepBytes / sizeof(T)) return;
+  gone.clear();
+  v.swap(gone);
+}
+
+}  // namespace
+
+DeferCalls real_defer_calls() noexcept {
+  DeferCalls c;
+  c.add_ref = real_add_ref_unknown;
+  c.release = real_release_unknown;
+  return c;
+}
+
+const DeferCalls& defer_calls() noexcept {
+  if (const DeferCalls* c = g_calls.load(std::memory_order_acquire)) return *c;
+  static const DeferCalls real = real_defer_calls();
+  return real;
+}
+
+void set_defer_calls(const DeferCalls& c) noexcept {
+  DeferCalls merged = real_defer_calls();
+  if (c.add_ref != nullptr) merged.add_ref = c.add_ref;
+  if (c.release != nullptr) merged.release = c.release;
+  // The tables set stay for the process (a few per test run).
+  g_calls.store(new DeferCalls(merged), std::memory_order_release);
+}
+
+Deferred::~Deferred() { clear(); }
+
+void Deferred::hold_upload(ID3D12Resource* buffer, u64 size) {
+  alive()[6].fetch_add(1, std::memory_order_relaxed);
+  alive()[7].fetch_add(size, std::memory_order_relaxed);
+  upload_bytes += size;
+  uploads.push_back(buffer);
+}
+
+void Deferred::clear() {
+  alive()[6].fetch_sub(uploads.size(), std::memory_order_relaxed);
+  alive()[7].fetch_sub(upload_bytes, std::memory_order_relaxed);
+  const ScratchCalls& sc = scratch_calls();
+  const DeferCalls& dc = defer_calls();
+  reuse(copies);
+  reuse_released(uploads, [&](ID3D12Resource* b) { sc.release(b); });
+  upload_bytes = 0;
+  reuse_released(kept, [&](IUnknown* o) { dc.release(o); });
+  reuse_hashed(kept_ids);
+  reuse_hashed(copies_held);
+  reuse(held);
+  reuse_hashed(refreshed);
+  reuse_hashed(textures);
+  reuse(writes);
+  reuse_released(backs, [&](const host::Back& b) { sc.release(b.buffer); });
+  reuse_hashed(wrote);
+  reuse(texture_backs);
+  reuse(readbacks);
+  reuse(readback_backs);
+  budget_zeroed = false;
+  indirect_used = 0;
+  reuse(open_uses);
+  at_close.reuse();
+  ends_at_write = false;
+}
+
+bool Deferred::empty() const noexcept {
+  return copies.empty() && uploads.empty() && kept.empty() && copies_held.empty() && held.empty() &&
+         textures.empty() && writes.empty() && backs.empty() && at_close.is_empty();
+}
+
+}  // namespace larp::gpu::host
+
+namespace larp::gpu::list {
+
+namespace {
+void push(std::vector<host::Step>& to, host::Step::Kind kind, usize dst, usize src, usize len) {
+  host::Step s;
+  s.kind = kind;
+  s.dst = dst;
+  s.src = src;
+  s.len = len;
+  to.push_back(std::move(s));
+}
+}  // namespace
+
+void HostList::defer_copy(u8* dst, const u8* src, usize len, StepFrom from) const {
+  std::lock_guard lock(deferred_mu);
+  push(deferred.copies, host::Step::Kind::Copy, reinterpret_cast<usize>(dst), reinterpret_cast<usize>(src), len);
+  deferred.copies.back().from = from;
+  deferred.refreshed.clear();
+  refresh_epoch_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void HostList::defer_refresh(const std::shared_ptr<shadow::Shadow>& copy, usize address, usize len, u32 ask) const {
+  std::lock_guard lock(deferred_mu);
+  const host::RefreshKey key{reinterpret_cast<usize>(copy.get()), address, len};
+  if (deferred.refreshed.insert(key).second) {
+    push(deferred.copies, host::Step::Kind::Refresh, 0, address, len);
+    deferred.copies.back().copy = copy;
+    deferred.copies.back().ask = ask;
+  }
+}
+
+void HostList::defer_exact(const std::shared_ptr<shadow::Shadow>& copy, usize address, usize len, u32 ask) const {
+  std::lock_guard lock(deferred_mu);
+  // Apart from a plain refresh of the same range.
+  const host::RefreshKey key{reinterpret_cast<usize>(copy.get()), address, len | usize{1} << 63};
+  if (deferred.refreshed.insert(key).second) {
+    push(deferred.copies, host::Step::Kind::Exact, 0, address, len);
+    deferred.copies.back().copy = copy;
+    deferred.copies.back().ask = ask;
+  }
+}
+
+void HostList::defer_gpu_write(const std::shared_ptr<shadow::Shadow>& copy, usize address, usize len) const {
+  std::lock_guard lock(deferred_mu);
+  push(deferred.copies, host::Step::Kind::GpuWrite, 0, address, len);
+  deferred.copies.back().copy = copy;
+}
+
+void HostList::defer_read_back(ID3D12Resource* buffer, u8* dst, std::array<usize, 3> rows) const {
+  std::lock_guard lock(deferred_mu);
+  deferred.backs.push_back(host::Back{buffer, reinterpret_cast<usize>(dst), rows});
+}
+
+std::vector<std::pair<usize, std::shared_ptr<resource::HostTexture>>> HostList::wrote() const {
+  std::lock_guard lock(deferred_mu);
+  return {deferred.wrote.begin(), deferred.wrote.end()};
+}
+
+void HostList::note_wrote(usize resource, const std::shared_ptr<resource::HostTexture>& copy) const {
+  std::lock_guard lock(deferred_mu);
+  deferred.wrote.try_emplace(resource, copy);
+}
+
+void HostList::defer_write(u8* dst, queue::Written what, usize bytes) const {
+  std::lock_guard lock(deferred_mu);
+  deferred.writes.push_back(host::DeferredWrite{reinterpret_cast<usize>(dst), what, bytes});
+}
+
+void HostList::end_at_write() const {
+  std::lock_guard lock(deferred_mu);
+  deferred.ends_at_write = true;
+}
+
+bool HostList::ends_at_write() const {
+  std::lock_guard lock(deferred_mu);
+  return deferred.ends_at_write;
+}
+
+bool HostList::note_open_use(const std::shared_ptr<bufobj::Object>& object) const {
+  std::lock_guard lock(deferred_mu);
+  for (const auto& o : deferred.open_uses) {
+    if (o.get() == object.get()) return false;
+  }
+  deferred.open_uses.push_back(object);
+  return true;
+}
+
+std::vector<std::shared_ptr<bufobj::Object>> HostList::take_open_uses() const {
+  std::lock_guard lock(deferred_mu);
+  return std::exchange(deferred.open_uses, {});
+}
+
+bool HostList::hold_copy(const std::shared_ptr<shadow::Shadow>& copy) const {
+  const usize at = reinterpret_cast<usize>(copy.get());
+  // (A copy is its own line of memory at least: the bits above 6.)
+  std::atomic<usize>& lately = held_lately[(at >> 6) % kHeldLately];
+  if (lately.load(std::memory_order_relaxed) == at) return false;
+  std::lock_guard lock(deferred_mu);
+  const bool first = deferred.copies_held.try_emplace(at, copy).second;
+  lately.store(at, std::memory_order_relaxed);
+  return first;
+}
+
+void HostList::keep(IUnknown* object) const {
+  std::lock_guard lock(deferred_mu);
+  // Once per list: a pipeline and its root signature are named at every change of pipeline, and one hold keeps them.
+  if (deferred.kept_ids.insert(reinterpret_cast<usize>(object)).second) {
+    host::defer_calls().add_ref(object);
+    deferred.kept.push_back(object);
+  }
+}
+
+bool HostList::first(usize id) const {
+  std::lock_guard lock(deferred_mu);
+  return deferred.kept_ids.insert(id).second;
+}
+
+void HostList::hold(std::shared_ptr<void> thing) const {
+  std::lock_guard lock(deferred_mu);
+  deferred.held.push_back(std::move(thing));
+}
+
+bool HostList::first_use(usize key) const {
+  std::lock_guard lock(deferred_mu);
+  return deferred.textures.insert(key).second;
+}
+
+void HostList::defer(std::move_only_function<void()> work) const {
+  std::lock_guard lock(deferred_mu);
+  push(deferred.copies, host::Step::Kind::Run, 0, 0, 0);
+  deferred.copies.back().work = std::move(work);
+  deferred.refreshed.clear();
+  refresh_epoch_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void HostList::defer_host(std::move_only_function<void()> work) const {
+  std::lock_guard lock(deferred_mu);
+  push(deferred.copies, host::Step::Kind::Host, 0, 0, 0);
+  deferred.copies.back().work = std::move(work);
+}
+
+void HostList::defer_host_read(const u8* src, usize len, std::move_only_function<void()> work) const {
+  std::lock_guard lock(deferred_mu);
+  push(deferred.copies, host::Step::Kind::HostRead, 0, reinterpret_cast<usize>(src), len);
+  deferred.copies.back().work = std::move(work);
+}
+
+bool HostList::deferred_empty() const {
+  std::lock_guard lock(deferred_mu);
+  return deferred.empty();
+}
+
+}  // namespace larp::gpu::list

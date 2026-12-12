@@ -168,7 +168,70 @@ void stood(u64 since) { stood_at(since, now()); }
 ClockState clock_state_at(u64 now) {
   ClockState s;
   s.idle = {now, now};
+  s.gaps.since = s.gaps.last = now;
+  s.gaps.worked = worked_at(now);
   return s;
+}
+
+namespace {
+
+// Called with the clock lock held before a graphics state transition.
+// Split open intervals at frame boundaries too. The working counter is
+// sampled across threads, so cap its delta at the interval length.
+void accrue(ClockState& state, u64 now) {
+  GraphicsGaps& g = state.gaps;
+  const u64 elapsed = since_us(now, g.last);
+  const u64 worked_now = worked_at(now);
+  if (state.idle[0]) {
+    if (g.presenting) {
+      g.present += elapsed;
+    } else {
+      const u64 preparing = std::min(elapsed, since_us(worked_now, g.worked));
+      g.preparing += preparing;
+      g.title += elapsed - preparing;
+    }
+  } else if (g.copying) {
+    g.copy += elapsed;
+  } else if (state.held[0]) {
+    g.compute += elapsed;
+  }
+  g.last = now;
+  g.worked = worked_now;
+}
+
+}  // namespace
+
+void graphics_present_at(ClockState& state, bool on, u64 now) {
+  accrue(state, now);
+  state.gaps.presenting = on;
+}
+
+void graphics_copy_at(ClockState& state, bool on, u64 now) {
+  accrue(state, now);
+  state.gaps.copying = on;
+}
+
+std::optional<GraphicsGaps> graphics_frame_at(ClockState& state, u64 now) {
+  accrue(state, now);
+  GraphicsGaps& g = state.gaps;
+  ++g.frames;
+  if (since_us(now, g.since) < 60'000'000) return std::nullopt;
+  const GraphicsGaps window = g;
+  g.since = now;
+  g.frames = g.title = g.preparing = g.present = g.copy = g.compute = g.sends = g.copy_waits = 0;
+  return window;
+}
+
+std::string graphics_gap_text(const GraphicsGaps& g, bool watched) {
+  if (!watched) return "graphics queue idle estimate unavailable (no graphics fence watcher)";
+  const f64 frames = static_cast<f64>(std::max<u64>(1, g.frames));
+  const auto ms = [frames](u64 us) { return static_cast<f64>(us) / 1000.0 / frames; };
+  return std::format("graphics queue idle estimate over {} frames, ms/frame: total {:.3f}, awaiting next title "
+                     "submission (residual) {:.3f}, layer preparing {:.3f}, copy queue {:.3f}, Present {:.3f}, "
+                     "compute queue {:.3f}. Per frame {:.1f} sends, {:.1f} copy waits{}",
+                     g.frames, ms(g.title + g.preparing + g.copy + g.present + g.compute), ms(g.title),
+                     ms(g.preparing), ms(g.copy), ms(g.present), ms(g.compute), static_cast<f64>(g.sends) / frames,
+                     static_cast<f64>(g.copy_waits) / frames, g.watching ? "" : " (queue wait watcher unavailable)");
 }
 
 void clock_both(ClockState& state, u64 now) {
@@ -184,6 +247,10 @@ void clock_both(ClockState& state, u64 now) {
 }
 
 u64 card_clock_sent(ClockState& state, usize queue, u64 now) {
+  if (queue == 0) {
+    accrue(state, now);
+    ++state.gaps.sends;
+  }
   state.sent[queue] += 1;
   const u64 value = state.sent[queue];
   if (state.idle[queue]) {
@@ -200,12 +267,23 @@ u64 card_clock_sent(ClockState& state, usize queue, u64 now) {
   return value;
 }
 
-void card_clock_wait(ClockState& state, usize queue, u64 value) {
-  state.waits[queue].emplace_back(state.sent[queue], value);
+void card_clock_wait(ClockState& state, usize queue, u64 value, bool copy) {
+  auto& waits = state.waits[queue];
+  if (copy) {
+    ++state.gaps.copy_waits;
+    // Only the latest consecutive feeder fence before a send matters to
+    // the observer. Never combine across work or another kind of wait.
+    if (!waits.empty() && waits.back().copy && waits.back().before == state.sent[queue]) {
+      waits.back().value = value;
+      return;
+    }
+  }
+  waits.push_back({state.sent[queue], value, copy});
 }
 
 void card_clock_reached(ClockState& state, usize queue, u64 target, u64 now) {
   if (state.sent[queue] == target && !state.idle[queue]) {
+    if (queue == 0) graphics_copy_at(state, false, now);
     state.idle[queue] = now;
     clock_both(state, now);
     if (state.idle[1 - queue]) state.none = std::pair{now, worked_at(now)};
@@ -213,12 +291,14 @@ void card_clock_reached(ClockState& state, usize queue, u64 target, u64 now) {
 }
 
 void card_clock_held_from(ClockState& state, usize queue, u64 now) {
+  if (queue == 0) accrue(state, now);
   state.held[queue] = now;
   clock_both(state, now);
 }
 
 void card_clock_held_until(ClockState& state, usize queue, u64 now) {
   if (state.held[queue]) {
+    if (queue == 0) accrue(state, now);
     const u64 since = *state.held[queue];
     state.held[queue].reset();
     report_counters().card_clock_us[4 + queue].fetch_add(since_us(now, since), RX);

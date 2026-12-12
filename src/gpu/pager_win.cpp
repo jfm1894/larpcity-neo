@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <system_error>
+#include <unordered_map>
 
 #include "larp/core/log.h"
 #include "larp/gpu/cardmem.h"
@@ -179,11 +180,13 @@ struct State {
   usize base;
   u32 pages;
   Buddy buddy;
-  // Live blocks by first page.
-  std::map<u32, Block> blocks;
-  // Small pages by page, and per class (CPU 0, GPU 1) and longest free run
-  // (1 to 16) the pages that have it.
-  std::map<u32, Small> smalls;
+  // Live blocks by first page. Looked up by key only, never walked: the
+  // order of its entries is not observable.
+  std::unordered_map<u32, Block> blocks;
+  // Small pages by page (by key only, as the blocks), and per class (CPU 0,
+  // GPU 1) and longest free run (1 to 16) the pages that have it.
+  using Smalls = std::unordered_map<u32, Small>;
+  Smalls smalls;
   std::set<u32> runs[2][17];
   // Blocks given back while a storage read still wrote them: free again
   // once it does not (settle).
@@ -303,14 +306,51 @@ struct State {
       set.erase(page);
   }
 
-  void set_small(u32 page, Small s) {
+  // The set that indexes a page with the bitmap of `s`: its class's, for its
+  // longest free run; none for a page with no free slot.
+  [[nodiscard]] std::set<u32>* run_set(Small s) noexcept {
+    const usize run = s.used == 0xFFFF ? 0 : longest_free(s.used).second;
+    return run == 0 ? nullptr : &runs[s.gpu ? 1 : 0][run];
+  }
+
+  // `page`, indexed as `old`, is indexed as `now`: the sets hold what
+  // index(page, old, false) then index(page, now, true) leave in them, with
+  // no node freed and allocated again where the page stays indexed.
+  void reindex(u32 page, Small old, Small now) {
+    std::set<u32>* const from = run_set(old);
+    std::set<u32>* const to = run_set(now);
+    if (from == to) {
+      // Taken out of a set and put back in it: the page is in it.
+      if (to != nullptr) to->insert(page);
+      return;
+    }
+    if (to == nullptr) {
+      from->erase(page);
+      return;
+    }
+    if (from != nullptr) {
+      auto node = from->extract(page);
+      if (!node.empty()) {
+        // The node goes over with its key; one the set already holds is
+        // dropped, as an insert of a key it holds does nothing.
+        (void)to->insert(std::move(node));
+        return;
+      }
+    }
+    to->insert(page);
+  }
+
+  // The page's entry, after it.
+  Smalls::iterator set_small(u32 page, Small s) {
     const auto [it, fresh] = smalls.try_emplace(page, s);
-    if (!fresh) {
+    if (fresh) {
+      index(page, s, true);
+    } else {
       const Small old = it->second;
       it->second = s;
-      index(page, old, false);
+      reindex(page, old, s);
     }
-    index(page, s, true);
+    return it;
   }
 
   // `n` slots (1 to 16) in a small page of the class, from an existing page
@@ -324,11 +364,14 @@ struct State {
         if (!set.empty() && (!found || *set.begin() < *found)) found = *set.begin();
       }
       if (found) {
-        Small s = smalls.at(*found);
+        Small& entry = smalls.at(*found);
+        const Small old = entry;
         // A page indexed by its longest free run has it.
-        const u32 slot = first_fit(s.used, n).value_or(0);
+        const u32 slot = first_fit(old.used, n).value_or(0);
+        Small s = old;
         s.used = static_cast<u16>(s.used | run_mask(n, slot));
-        set_small(*found, s);
+        entry = s;
+        reindex(*found, old, s);
         return address(*found) + usize{slot} * kSlot;
       }
     }
@@ -369,20 +412,24 @@ struct State {
       breach(std::format("{}: {} slots from {:#x} do not lie in one small page; nothing is given back", what, n, at));
       return;
     }
-    if (!smalls.contains(*page)) {
+    // The page's entry, found once: nothing below changes the small pages
+    // before its last use (the hooks cannot reach this state, whose lock
+    // this thread holds).
+    auto entry = smalls.find(*page);
+    if (entry == smalls.end()) {
       const auto it = blocks.find(*page);
       if (it != blocks.end() && it->second.order == 0) {
         const bool gpu = it->second.kind == Kind::Gpu;
         blocks.erase(it);
         // Its 64 KiB stay counted, as the small page's.
-        set_small(*page, Small{gpu, 0xFFFF});
+        entry = set_small(*page, Small{gpu, 0xFFFF});
         add(kMadeSmall, 1);
       } else {
         breach(std::format("{}: {} slots from {:#x}, a page that is no small page; nothing is given back", what, n, at));
         return;
       }
     }
-    Small s = smalls.at(*page);
+    Small s = entry->second;
     const u16 mask = run_mask(n, slot);
     if ((s.used & mask) != mask) {
       breach(std::format("{}: {} slots from {:#x}, of which some were not handed out (page {:#06x}); nothing is "
@@ -396,11 +443,13 @@ struct State {
     if (g_hooks.pieces_released != nullptr) g_hooks.pieces_released(at, usize{n} << 12);
     if (g_hooks.rt_released != nullptr) g_hooks.rt_released(at, usize{n} << 12);
     if (s.used != 0) {
-      set_small(*page, s);
+      const Small old = entry->second;
+      entry->second = s;
+      reindex(*page, old, s);
       return;
     }
-    index(*page, smalls.at(*page), false);
-    smalls.erase(*page);
+    index(*page, entry->second, false);
+    smalls.erase(entry);
     give(*page, 0, 1);
     t.set_used(t.used() - kPage);
     counted = counted > kPage ? counted - kPage : 0;

@@ -20,7 +20,7 @@
 //
 // The private-data diagnostics on resources (host.rs 1366-1579: `Gone`,
 // `watch_shown`, `let_go_at_null`, `shown_after_let_go`) are `GoneHooks`,
-// filled by gpu-host-20c. gpu-host-3: nothing of the running program calls
+// filled by host_gone.h's fill_gone_hooks(). gpu-host-3: nothing of the running program calls
 // these until the parts of host.rs that do are ported.
 #pragma once
 
@@ -265,10 +265,10 @@ void submitting_reset() noexcept;
 [[nodiscard]] std::string submitting_now_at(u64 now);
 [[nodiscard]] inline std::string submitting_now() { return submitting_now_at(now_us()); }
 
-// ---- diagnostics left for gpu-host-20c ----
+// ---- private data on host objects (host_gone.h) ----
 
 // host.rs 1366-1579 (COM private data on resources, `diagnostics` builds):
-// none filled until gpu-host-20c; unfilled, nothing is said.
+// host_gone.h's fill_gone_hooks() fills them (host-21); unfilled, nothing is said.
 struct GoneHooks {
   // Gone::attach: logs `what` and `shape` when the host destroys `object`.
   void (*attach)(ID3D12Resource* object, const char* what, std::string shape) = nullptr;

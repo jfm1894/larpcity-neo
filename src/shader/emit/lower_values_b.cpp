@@ -276,14 +276,142 @@ Val Lower::thread_id(u8 c) {
   return component(f);
 }
 
-// Mesh: the counts and the primitives no lane exports. The console's
-// counts come from one lane's allocation request, which DXIL cannot
-// express (one call, dominating every output write).
-// shortcut: the counts are the declared maxima and each lane first culls
-// its primitive (all indices 0, zero area), so primitives past the
-// program's count are culled and vertices past it unused; this costs
-// the host the unused vertex and primitive slots. Pass the program's own
-// counts if that shows in frame time.
+namespace {
+
+// Prove the allocation and the actual export ranges together. A literal
+// allocation alone does not prove that removing trailing slots is harmless.
+// Require one straight-line request, with all positions and indices written
+// exactly over the respective prefixes. No divergent barrier or LDS handoff.
+std::optional<std::pair<u32, u32>> mesh_counts(const Parts& x, const Mesh& mesh, u32 threads) {
+  if (x.p.blocks.size() != 1 || x.p.blocks[0].exit.kind != ir::Exit::End || !threads) return std::nullopt;
+  const auto& insts = x.p.blocks[0].insts;
+  std::map<ir::Value, u32> constants;
+  // MergedWaveInfo is lowered as (group index / wave size) << 24.
+  const u32 wave = x.native.wave64 ? 64 : 32;
+  const u32 base_shift = x.native.wave64 ? 18 : 19;
+  std::set<ir::Value> wave_info, wave_bases, low_counts, lane_ids, group_ids;
+  for (const auto& [value, input] : x.io.inputs) {
+    if (input.kind == io::Input::MergedWaveInfo) wave_info.insert(value);
+  }
+  const auto known = [](const ir::Inst& inst, Operand op, const std::set<ir::Value>& values) {
+    if (op.kind != Operand::Scalar && op.kind != Operand::Vector) return false;
+    const auto v = inst.read(op.kind == Operand::Scalar ? ir::Reg::s(op.code) : ir::Reg::v(op.code));
+    return v && values.contains(*v);
+  };
+  std::map<ir::Value, u32> prefixes;
+  std::optional<u32> request;
+  const auto constant = [&](const ir::Inst& inst, Operand op) -> std::optional<u32> {
+    if (op.kind == Operand::Literal) return op.literal;
+    if (op.kind == Operand::Const) return resource::inline_constant(op.code);
+    if (op.kind != Operand::Scalar && op.kind != Operand::Vector) return std::nullopt;
+    const auto v = inst.read(op.kind == Operand::Scalar ? ir::Reg::s(op.code) : ir::Reg::v(op.code));
+    if (!v || !constants.contains(*v)) return std::nullopt;
+    return constants.at(*v);
+  };
+  for (usize i = 0; i < insts.size(); ++i) {
+    const auto& inst = insts[i];
+    const auto name = inst.name();
+    if (const auto* f = std::get_if<gfx10::fields::Sopp>(&inst.fields)) {
+      if ((name == "s_sendmsg" || name == "s_sendmsghalt") && (f->imm & 15) == kGsAllocReq) {
+        const auto v = inst.read(ir::Reg::s(ir::kM0));
+        if (request || name != "s_sendmsg" || !v || !constants.contains(*v)) return std::nullopt;
+        request = constants.at(*v);
+      }
+    } else if (const auto* s = std::get_if<gfx10::fields::Sop>(&inst.fields)) {
+      if (!s->dst || s->src.empty()) continue;
+      const auto dst = inst.write(ir::Reg::s(s->dst->code));
+      const auto a = constant(inst, s->src[0]);
+      if (!dst) continue;
+      if (name == "s_lshr_b32" && s->src.size() == 2 && known(inst, s->src[0], wave_info) &&
+          constant(inst, s->src[1]) == base_shift) wave_bases.insert(*dst);
+      if (!a) continue;
+      if (name == "s_mov_b32") constants[*dst] = *a;
+      if (s->src.size() == 2) {
+        const auto b = constant(inst, s->src[1]);
+        if (!b) continue;
+        if (name == "s_lshl_b32") constants[*dst] = *a << (*b & 31);
+        if (name == "s_or_b32") constants[*dst] = *a | *b;
+      }
+    } else if (const auto* v = std::get_if<gfx10::Valu>(&inst.fields)) {
+      if (v->sdwa || v->dpp || v->abs || v->neg || v->omod || v->clamp || v->opsel ||
+          v->src.empty() || x.st.guards[0][i]) continue;
+      const auto a = constant(inst, v->src[0]);
+      if (v->dst && v->dst->kind == Operand::Vector) {
+        const auto dst = inst.write(ir::Reg::v(v->dst->code));
+        if (!dst) continue;
+        if (name == "v_mov_b32" && a) constants[*dst] = *a;
+        if (v->src.size() != 2) continue;
+        const auto b = v->src[1];
+        // Count all bits below the lane (both halves for wave64).
+        if (name == "v_mbcnt_lo_u32_b32" && a == 0xffff'ffff && constant(inst, b) == 0u) {
+          low_counts.insert(*dst);
+          if (wave == 32 || threads <= 32) lane_ids.insert(*dst);
+        }
+        if (name == "v_mbcnt_hi_u32_b32" && a == 0xffff'ffff && known(inst, b, low_counts)) {
+          lane_ids.insert(*dst);
+        }
+        if (threads <= wave && lane_ids.contains(*dst)) group_ids.insert(*dst);
+        if (name == "v_add_nc_u32" && known(inst, v->src[0], wave_bases) && known(inst, b, lane_ids)) {
+          group_ids.insert(*dst);
+        }
+      }
+      if (name == "v_cmpx_gt_u32" && a && v->src.size() == 2 && v->src[1].kind == Operand::Vector) {
+        const auto index = inst.read(ir::Reg::v(v->src[1].code));
+        const auto mask = inst.write(ir::Reg::s(ir::kExec));
+        if (mask && index && group_ids.contains(*index)) prefixes[*mask] = *a;
+      }
+    } else if (std::holds_alternative<gfx10::fields::Exp>(inst.fields) && !request) {
+      return std::nullopt;
+    }
+  }
+  if (!request) return std::nullopt;
+  const u32 vertices = *request & 0xfff;
+  const u32 primitives = *request >> 12;
+  if (vertices > std::min(threads, mesh.max_vertices) || primitives > std::min(threads, mesh.max_primitives) ||
+      (!vertices && primitives)) return std::nullopt;
+  if (vertices && std::ranges::none_of(x.outputs, [](const auto& e) { return e.kind == 3 && e.cols == 4; })) {
+    return std::nullopt;
+  }
+  bool position = false, indices = false;
+  for (const auto& e : x.io.exports) {
+    const auto kind = e.target.kind;
+    const bool prim = kind == io::Target::Primitive || kind == io::Target::PrimitiveParam;
+    const auto guard = x.st.guards[0][e.site.second];
+    u32 count = threads;
+    if (guard) {
+      const auto node = x.st.bools.node(*guard);
+      if (!node) return std::nullopt;
+      const auto& [atom, lo, hi] = *node;
+      if (atom.kind != structure::Atom::Lane || lo != structure::kFalse || hi != structure::kTrue ||
+          !prefixes.contains(atom.value)) return std::nullopt;
+      count = std::min(threads, prefixes.at(atom.value));
+    }
+    if (count != (prim ? primitives : vertices)) return std::nullopt;
+    if (kind == io::Target::Position && e.target.index == 0) {
+      if (!std::ranges::all_of(e.values, [](const auto& v) { return v.has_value(); })) return std::nullopt;
+      position = true;
+    }
+    if (kind == io::Target::Primitive) {
+      if (!e.values[0]) return std::nullopt;
+      // The old emit_indices already culls indices >= min(threads, max_vertices).
+      // Below that bound we also need proof no index names a removed vertex.
+      if (vertices < std::min(threads, mesh.max_vertices)) {
+        if (!constants.contains(*e.values[0])) return std::nullopt;
+        const u32 tri = constants.at(*e.values[0]);
+        for (unsigned shift : {0u, 10u, 20u}) {
+          if (((tri >> shift) & corner_index_mask()) >= vertices) return std::nullopt;
+        }
+      }
+      indices = true;
+    }
+  }
+  if ((vertices && !position) || (primitives && !indices)) return std::nullopt;
+  return std::pair{vertices, primitives};
+}
+
+}  // namespace
+
+// Otherwise use the declared maxima and start every primitive culled.
 void Lower::mesh_prologue(const emit::Mesh& mesh_in) {
   emit::Mesh mesh = mesh_in;
   const u32 threads = must(s_.threads, "mesh")[0];
@@ -309,6 +437,14 @@ void Lower::mesh_prologue(const emit::Mesh& mesh_in) {
   }
   const usize e = s_.entry;
   const bitcode::Ty void_ = s_.t.void_;
+  if (x_.options.mesh_counts) {
+    if (const auto counts = mesh_counts(x_, mesh, threads)) {
+      const V vertices = s_.m.i32_const(counts->first);
+      const V primitives = s_.m.i32_const(counts->second);
+      s_.op(e, "setMeshOutputCounts", Attr::NoUnwind, void_, 168, {vertices, primitives});
+      return;  // Every promised primitive has its own emitIndices.
+    }
+  }
   const V v = s_.m.i32_const(mesh.max_vertices);
   const V p = s_.m.i32_const(mesh.max_primitives);
   s_.op(e, "setMeshOutputCounts", Attr::NoUnwind, void_, 168, {v, p});

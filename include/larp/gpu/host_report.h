@@ -139,6 +139,20 @@ bool working(bool on);
 void stood_at(u64 since, u64 now);
 void stood(u64 since);
 
+// Disjoint intervals of the graphics clock. A wait can be queued long
+// before any work needs it, so an empty queue takes priority over waits.
+struct GraphicsGaps {
+  u64 since = 0, last = 0, worked = 0, frames = 0;
+  u64 title = 0, preparing = 0, present = 0, copy = 0, compute = 0;
+  u64 sends = 0, copy_waits = 0;
+  bool presenting = false, copying = false, watching = false;
+};
+
+struct ClockWait {
+  u64 before, value;
+  bool copy = false;
+};
+
 // The card's clock's state (ClockState); times are now_us.
 struct ClockState {
   // Signals sent so far on each queue's fence.
@@ -147,8 +161,9 @@ struct ClockState {
   std::array<std::optional<u64>, 2> idle{};
   // While both are idle: since when, and what `worked` said then.
   std::optional<std::pair<u64, u64>> none;
-  // Per queue, the waits for the other queue not yet watched, oldest first: (signals sent before, the value).
-  std::array<std::deque<std::pair<u64, u64>>, 2> waits;
+  // Per queue, inter-queue waits in issuance order, including graphics waits for uploads.
+  std::array<std::deque<ClockWait>, 2> waits;
+  GraphicsGaps gaps;
   // Per queue, while it stands at a wait for the other: since when.
   std::array<std::optional<u64>, 2> held{};
   // While both have something to run and neither stands at a wait: since when.
@@ -161,7 +176,11 @@ void clock_both(ClockState& state, u64 now);
 // card_sent's part of the state: queue `queue` was sent lists; returns the value its clock fence is signalled to.
 u64 card_clock_sent(ClockState& state, usize queue, u64 now);
 // A wait for the other queue went on `queue` for the other's host fence to reach `value`.
-void card_clock_wait(ClockState& state, usize queue, u64 value);
+void card_clock_wait(ClockState& state, usize queue, u64 value, bool copy = false);
+void graphics_present_at(ClockState& state, bool on, u64 now);
+void graphics_copy_at(ClockState& state, bool on, u64 now);
+[[nodiscard]] std::optional<GraphicsGaps> graphics_frame_at(ClockState& state, u64 now);
+[[nodiscard]] std::string graphics_gap_text(const GraphicsGaps& gaps, bool watched);
 // card_clock_watch, after its wait: the card reached signal `target` on `queue` at `now`.
 void card_clock_reached(ClockState& state, usize queue, u64 target, u64 now);
 // card_clock_held: `queue` stands at a wait for the other from `now` ...
@@ -174,11 +193,16 @@ struct CardClock {
   // A fence per host queue, and the host's own fence per host queue (which a queue's wait names).
   std::array<ID3D12Fence*, 2> fences{};
   std::array<ID3D12Fence*, 2> host{};
+  ID3D12Fence* copy = nullptr;
   std::mutex lock;
   ClockState state;
   std::array<std::condition_variable, 2> sent;
   std::array<std::condition_variable, 2> waits;
 };
+// Look up the process clock without making a device or starting any threads.
+[[nodiscard]] CardClock* current_card_clock();
+void graphics_present(bool on);
+void graphics_frame();
 // The clock's thread for host queue `queue` (card_clock_watch) and its second (card_clock_held); they never
 // return. Windows only.
 void card_clock_watch(CardClock& clock, usize queue);

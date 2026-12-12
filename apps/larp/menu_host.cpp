@@ -13,9 +13,10 @@
 #include "hooks.h"
 #include "larp/hle/settings_menu.h"
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 #include "larp/ffi/gpu_rust.h"
 #include "larp/ffi/gpu_rust_runtime.h"
+#include "layer_cpp.h"
 #endif
 
 namespace larp::app {
@@ -24,7 +25,7 @@ namespace {
 
 namespace menu = hle::settings::menu;
 
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
 
 // overlay::show: the rows and spans as the C interface takes them. The
 // layer copies the texts.
@@ -45,10 +46,10 @@ void show(const menu::Panel& panel) {
     rows[i] = larp_rs_overlay_row_t{
         .spans = spans[i].data(), .count = spans[i].size(), .band = static_cast<uint8_t>(row.band)};
   }
-  larp_rs_overlay_show(panel.columns, rows.data(), rows.size());
+  LARP_RS(overlay_show)(panel.columns, rows.data(), rows.size());
 }
 
-void hide() { larp_rs_overlay_hide(); }
+void hide() { LARP_RS(overlay_hide)(); }
 
 // settings.rs `ours_status`: the layer's line for one of its own options.
 std::string status(game::settings::Target::Tag target) {
@@ -65,16 +66,16 @@ std::string status(game::settings::Target::Tag target) {
     default: return {};
   }
   std::string text(512, '\0');
-  const usize len = larp_rs_status(which, reinterpret_cast<uint8_t*>(text.data()), text.size());
+  const usize len = LARP_RS(status)(which, reinterpret_cast<uint8_t*>(text.data()), text.size());
   if (len > text.size()) {
     text.resize(len);
-    (void)larp_rs_status(which, reinterpret_cast<uint8_t*>(text.data()), text.size());
+    (void)LARP_RS(status)(which, reinterpret_cast<uint8_t*>(text.data()), text.size());
   }
   text.resize(len);
   return text;
 }
 
-bool upscaler_live() { return larp_rs_dlss_live(); }
+bool upscaler_live() { return LARP_RS(dlss_live)(); }
 
 #endif  // LARP_RUST_GPU
 
@@ -82,7 +83,7 @@ bool upscaler_live() { return larp_rs_dlss_live(); }
 
 void install_menu_host() {
   menu::Host host;
-#if defined(LARP_RUST_GPU)
+#if defined(LARP_GPU_LAYER)
   host.show = &show;
   host.hide = &hide;
   host.status = &status;

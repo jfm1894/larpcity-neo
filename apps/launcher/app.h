@@ -40,6 +40,9 @@ struct State {
   std::string title_error;
   std::optional<Path> game_dir;
   bool have_title = false;  // the title's program is in the game's folder
+  // What the last choice of the game folder came to, under the Play page's button.
+  std::string folder_said;
+  bool folder_failed = false;
 
   // options.ini and settings.ini.
   bool have_options = false;
@@ -76,6 +79,7 @@ struct State {
   CopyFacts copy_facts;
   CopyPlan copy_plan;
   bool copy_with_cache = true;
+  bool copy_replace_data = false;  // the player's choice: data\ over this folder's own
   bool cache_reusable = false;
 
   // Tools. Which of its commands the package's larp.exe has is asked of larp.exe itself (`--help`);
@@ -121,6 +125,15 @@ class App {
   [[nodiscard]] Result<LaunchPlan> plan() const;
   // Starts the game and answers its end; for the launcher without a window (`--play`).
   [[nodiscard]] Result<RunEnd> play_and_wait();
+
+  // The game folder the player picked (the folder dialog's answer): the folder with the title's program in
+  // it, at the folder picked, above it or up to two levels in it, written to game-dir.txt (as configure.cmd
+  // writes it; series-x.cmd and series-s.cmd read the same file) and read back. Answers the folder kept, or
+  // why none was; either is in folder_said.
+  Result<Path> use_game_folder(const Path& picked);
+  // The regular Larp folder the player picked for the copy: the copy's sheet is shown for the folder meant
+  // (copy_source_of) once its files are asked, on a thread of its own.
+  void use_copy_source(const Path& picked);
 
   State s;
   void* window = nullptr;  // the owner of the dialogs

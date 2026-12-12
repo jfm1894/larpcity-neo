@@ -240,10 +240,25 @@ u64 chunk_released(u64 address, u64 size, u64 is_physical) {
 // releases the map.
 u64 map_released(uptr manager, const u8* map) {
   const bool whole = get<u16>(reinterpret_cast<uptr>(map) + 2) != 0;
-  const std::vector<std::pair<uptr, usize>> chunks = physical_chunks(map);
+  // physical_chunks' reading, into a buffer on the stack: the count is a byte, so at most 255 chunks, and the
+  // title's submitting thread makes no heap call here. All are read before any is released, as before.
+  const uptr m = reinterpret_cast<uptr>(map);
+  const usize virtuals = map[0];
+  const usize physicals = map[1];
+  struct Chunk {
+    uptr address;
+    usize size;
+  };
+  Chunk chunks[255];  // trivial: only the first `physicals` are written
+  for (usize i = 0; i < physicals; ++i) {
+    const uptr chunk = m + 16 + 24 * (virtuals + i);
+    chunks[i] = {static_cast<uptr>(get<u64>(chunk + 8)), static_cast<usize>(get<u64>(chunk + 16))};
+  }
   const layer::Windows windows = pager_windows();
-  for (const auto& [address, size] : chunks)
+  for (usize i = 0; i < physicals; ++i) {
+    const auto [address, size] = chunks[i];
     if (address != 0 && (whole || size < 0x801)) layer::streamed_released(windows, address, size, true);
+  }
   return fn<u64 (*)(uptr, const u8*)>(g_release_map.load(std::memory_order_acquire))(manager, map);
 }
 

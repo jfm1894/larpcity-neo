@@ -200,14 +200,21 @@ template <class A, class S>
     }
     const auto placed = a.table_constants(address, size);
     if (!placed) return null_entry();
+    const auto placed_entry = [&](u32 word) {
+      Entry entry = constants(word);
+      if constexpr (requires { a.retain_constants(); }) {
+        if (a.retain_constants()) entry.constants = {placed->buffer, placed->offset, size};
+      }
+      return entry;
+    };
     if (placed->kind == Constants::Kind::InHeap) {
-      return constants(larp::shader::emit::shader::kConstantsInHeap | placed->units);
+      return placed_entry(larp::shader::emit::shader::kConstantsInHeap | placed->units);
     }
     const std::optional<u32> index = a.single();
     if (!index) return std::nullopt;
     // (With the room a constant buffer view of them had: 256 bytes each.)
     a.raw_at(*index, placed->buffer, placed->offset, (u64{size} + 255) / 256 * 256);
-    return constants(*index);
+    return placed_entry(*index);
   }
   if (view) {
     std::optional<u32> index = kept_as(Own::View);

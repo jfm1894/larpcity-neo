@@ -2,7 +2,9 @@
 // way. The regular folder is only read.
 //
 //   game-dir.txt        always, when the regular folder has one (it replaces this folder's)
-//   data\               saves and settings.ini, only when this folder has no data yet
+//   data\               saves and settings.ini, when this folder has no data yet; when it has (the game
+//                       was started here once), only when the player asks to replace it, and then this
+//                       folder's data\ is first renamed to data-before-copy\ (nothing of it is deleted)
 //   cache\shaders       only when this build can reuse a copied cache (the packer writes that into the
 //   cache\pipelines     script: `$cacheReusable`), and then only the files this folder lacks
 //   controls.ini        only when this folder has none
@@ -38,6 +40,7 @@ struct CopyPlan {
   std::string error;  // not empty: nothing is copied, and why
   bool game_dir = false;
   bool data = false;
+  bool data_replaces = false;  // this folder's data\ is renamed to data-before-copy\ first
   bool controls = false;
   std::vector<std::string> cache_parts;  // "shaders", "pipelines"
   u64 cache_bytes = 0;
@@ -45,8 +48,20 @@ struct CopyPlan {
   std::vector<std::string> lines;
 };
 
-// `cache_reusable`: the build's flag; `with_cache`: the player's choice (the script's -NoCache, reversed).
-[[nodiscard]] CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache);
+// `cache_reusable`: the build's flag; `with_cache`: the player's choice (the script's -NoCache, reversed);
+// `replace_data`: the player's choice to copy data\ over this folder's own (kept as data-before-copy\).
+[[nodiscard]] CopyPlan plan_copy(const CopyFacts& facts, bool cache_reusable, bool with_cache,
+                                 bool replace_data = false);
+
+// The regular folder meant by the folder the player picked: the one with bin\larp.exe in it at the folder
+// picked, above it (data\, its saves or cache\ was picked) or in it (the folder above was picked), this
+// folder passed over below the one picked. The folder picked itself when there is none, so that the plan
+// says why it is refused.
+[[nodiscard]] Path copy_source_of(const Path& picked, const Path& here);
+
+// What this folder's data\ is renamed to before a copy replaces it: data-before-copy, or with -2, -3 …
+// when that is taken.
+[[nodiscard]] Path kept_data_folder(const Path& here);
 
 // The flag as the packer wrote it into bin\copy-from-larp.ps1 (`$cacheReusable = $true`); false when the
 // script does not say, so that a cache that could not be reused is never copied.

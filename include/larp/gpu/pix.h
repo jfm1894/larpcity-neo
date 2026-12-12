@@ -4,10 +4,10 @@
 // passed on to the host's lists and queues where a capture is attached.
 //
 // The module itself (the wire formats of the markers, the switches
-// LARP_PIX and LARP_PIX_MARKERS, the capture libraries) is not ported: the
-// types below are what queue.h and list.h share with it, and PixHooks
-// stands in for its functions. With none set no marker is decoded: the
-// marker methods do nothing, as before the release.
+// LARP_PIX and LARP_PIX_MARKERS, the capture libraries) is pix_module.h:
+// the types below are what queue.h and list.h share with it, and PixHooks
+// its functions, which the C++ layer's switch-on sets. With none set no
+// marker is decoded: the marker methods do nothing.
 #pragma once
 
 #include <optional>

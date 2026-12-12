@@ -15,6 +15,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -110,13 +111,16 @@ struct Registry {
   std::map<u64, Entry> entries;
   // Title slots whose host slot shows a texture of the registry: by handle
   // the view it was made from, and by address the handles and textures.
-  std::map<u64, Shown> by_handle;
+  // by_handle, written and lingering are only ever looked up by handle, never
+  // walked in order: hashed (a slot's free asks all three on the title's
+  // submitting thread).
+  std::unordered_map<u64, Shown> by_handle;
   // Title slots whose record a texture event wrote, with that record's key.
-  std::map<u64, u64> written;
+  std::unordered_map<u64, u64> written;
   std::map<u64, Slots> by_address;
   // Title slots whose host slot still shows a texture whose memory the title
   // released.
-  std::map<u64, std::pair<Shown, std::shared_ptr<Hosted>>> lingering;
+  std::unordered_map<u64, std::pair<Shown, std::shared_ptr<Hosted>>> lingering;
   // By mip handle, in the order exchanged: the entries that wait behind the
   // handle's entry until a drain has sent their texture's copies.
   std::map<u64, std::vector<Entry>> waiting;
@@ -1312,6 +1316,29 @@ void push_object(ObjectUpload upload) {
   g_queue.objects.push_back(std::move(upload));
 }
 
+PlacedIn placed_sums(std::span<const std::pair<u64, u64>> placed) {
+  const auto pages = [](u64 start, u64 end) {
+    const u64 from = (start + 0xFFF) & ~u64{0xFFF}, to = end & ~u64{0xFFF};
+    return to > from ? to - from : 0;
+  };
+  PlacedIn out;
+  // The run of textures that touch, so far.
+  std::optional<std::pair<u64, u64>> run;
+  for (const auto& [at, size] : placed) {
+    const u64 end = at + size;
+    out.textures += 1;
+    out.bytes += size;
+    if (run && at <= run->second) {
+      run->second = std::max(run->second, end);
+      continue;
+    }
+    if (run) out.pages += pages(run->first, run->second);
+    run = std::pair{at, end};
+  }
+  if (run) out.pages += pages(run->first, run->second);
+  return out;
+}
+
 Sizes sizes() {
   Sizes s;
   {
@@ -1366,5 +1393,17 @@ void reset() {
 }
 
 }  // namespace detail
+
+PlacedIn placed_in(u64 base, u64 len) {
+  const u64 end = base + len < base ? ~u64{0} : base + len;
+  std::vector<std::pair<u64, u64>> placed;
+  {
+    const std::lock_guard lock(g_registry_mu);
+    const auto& entries = g_registry.entries;
+    for (auto e = entries.lower_bound(base); e != entries.end() && e->first < end; ++e)
+      placed.emplace_back(e->first, e->second.shape->size);
+  }
+  return detail::placed_sums(placed);
+}
 
 }  // namespace larp::gpu::texevents

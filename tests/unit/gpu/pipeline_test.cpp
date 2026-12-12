@@ -17,6 +17,7 @@
 
 #include "check.h"
 #include "larp/core/hash.h"
+#include "larp/gpu/mesh_pair.h"
 #include "larp/gpu/device.h"
 #include "larp/gpu/pipeline_parts.h"
 #include "larp/gpu/pipeline_state.h"
@@ -304,6 +305,22 @@ TEST(gpu_pipeline_queue_takes_the_asked_for_first) {
   detail::forget_shared();
 }
 
+TEST(gpu_table_cbv_plan_and_root_budget) {
+  pl::Translated t;
+  t.host.table_cbvs.push_back({3, 8, 64, 0});
+  t.host.user_data.push_back({55, 3, static_cast<shader::RootType>(shader::resource::kUserTableBias), 8});
+  const auto plan = pl::Plan::of(t);
+  CHECK(plan.lists && plan.tables.size() == 1 && plan.tables.front().slot == 3);
+  t.host.root_cbvs = {1, 2};
+  t.host.root_srvs = {gpu::kSlotTables};
+  t.host.root_uavs = {3};
+  CHECK(pl::root_dwords(t.host, nullptr) == 64);
+  t.host.table_cbvs.push_back({4, 0, 8, 0});
+  CHECK(pl::root_dwords(t.host, nullptr) == 66);
+  t.host.user_data.front().index = 56;
+  CHECK(pl::root_dwords(t.host, nullptr) == 70);
+}
+
 TEST(gpu_shader_cache_entries_round_trip) {
   gpu::HostShader s;
   s.stage = shader::HwStage::Ps;
@@ -323,12 +340,14 @@ TEST(gpu_shader_cache_entries_round_trip) {
   s.half_views.emplace_back(u8{5}, 77u);
   s.half_accesses = 3;
   s.constant_reads.push_back({2, 4, 6, 8});
+  s.table_cbvs.push_back({2, 4, 6, 8});
   s.slot_views.emplace_back(u8{6}, 99u);
   const std::vector<u8> bytes = sc::detail::encode(s);
   CHECK(std::memcmp(bytes.data(), "VSH1", 4) == 0 && bytes[4] == 5);
   const auto back = sc::detail::decode(bytes);
   REQUIRE(back.has_value());
   CHECK(sc::detail::encode(*back) == bytes);
+  CHECK(back->table_cbvs == s.table_cbvs);
   CHECK(back->stage == s.stage && back->dxil == s.dxil && back->user_data.size() == 2);
   CHECK(static_cast<u32>(back->user_data[0].root) == 3 && static_cast<u32>(back->user_data[1].root) == 9);
   CHECK(back->static_samplers[0].mip_lod_bias == -0.5f && back->root_uavs == s.root_uavs);
@@ -373,7 +392,7 @@ TEST(gpu_shader_cache_is_in_front_of_the_translator) {
   // One that does not translate: the translator's words, and nothing kept.
   const auto bad = sc::host_shader(container(0x0300'0000));
   REQUIRE(!bad.has_value());
-  CHECK(bad.error() == "converter shader.dxil v2: no such program");
+  CHECK(bad.error() == "converter shader.dxil v" + std::to_string(sc::kVersion) + ": no such program");
   CHECK(!sc::host_shader(container(0x0300'0000)).has_value() && g_translations == 8);
 }
 
@@ -1701,6 +1720,12 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
     CHECK(!d::boost_maker_in(*p, locks, marks, raise) && raised.size() == 1);
   }
   {
+    CHECK(d::can_defer_warmup(false, false, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, false, false, 0, false));
+    CHECK(!d::can_defer_warmup(false, false, false, 1, true));
+    CHECK(!d::can_defer_warmup(true, false, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, true, false, 1, false));
+    CHECK(!d::can_defer_warmup(false, false, true, 1, false));
     // A pipeline the manifest passes over is made if a draw asks meanwhile.
     using Made = std::optional<int>;
     const auto never = []() -> std::pair<Made, bool> {
@@ -1756,4 +1781,26 @@ TEST(gpu_pipeline_make_queue_lanes_and_makers) {
     CHECK(w->needs_blob_only(pressed) &&
           pl::manifest::warm_decision(pl::manifest::Mode::On, true, true, true) == pl::manifest::Warm::Skip);
   }
+}
+
+TEST(mesh_pair_requires_both_exact_sources_and_intact_outputs) {
+  using namespace larp;
+  namespace pair = larp::gpu::mesh_pair;
+  std::array<u8, 32> a{'D','X','B','C'};
+  a[24] = 32;
+  auto b = a;
+  b[8] = 1;
+  const auto key = pair::identity(a, b);
+  auto packed = pair::encode(key, b, a);
+  auto decoded = pair::decode(packed, key);
+  REQUIRE(decoded);
+  CHECK(std::ranges::equal((*decoded)[0], b));
+  CHECK(std::ranges::equal((*decoded)[1], a));
+  CHECK(!pair::decode(packed, pair::identity(b, a)));
+  for (usize n = 0; n < packed.size(); ++n)
+    CHECK(!pair::decode(std::span(packed).first(n), key));
+  packed[48] ^= 1;
+  CHECK(!pair::decode(packed, key));
+  b[24] = 30;
+  CHECK(!pair::decode(pair::encode(key, b, a), key));
 }

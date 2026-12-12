@@ -131,9 +131,12 @@ ShadowRef owned_copy(u64 start, u64 len, bool window) {
   void* heap = nullptr;
   u64 offset = 0;
   if (!window && h.pool_buffer && h.pool_buffer(static_cast<usize>(start), size, &heap, &offset) && h.owned_title_buffer) {
-    buffer = h.owned_title_buffer(size, heap, offset);
-    if (buffer && !(h.pool_hold && h.pool_hold(buffer, heap))) buffer = nullptr;
-    if (!buffer && h.pool_refused) h.pool_refused();
+    // The Rust's closure returns at `host()?` with no host, before poolheap::refused.
+    if (!h.host_present || h.host_present()) {
+      buffer = h.owned_title_buffer(size, heap, offset);
+      if (buffer && !(h.pool_hold && h.pool_hold(buffer, heap))) buffer = nullptr;
+      if (!buffer && h.pool_refused) h.pool_refused();
+    }
   }
   std::shared_ptr<void> slab;
   if (!buffer && h.slab_place) {

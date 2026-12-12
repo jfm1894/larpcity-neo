@@ -39,6 +39,8 @@ struct FrameHooks {
   void (*slept)(u64 us) = nullptr;          // larp_gpu::framewaits::slept
 };
 void set_frame_hooks(const FrameHooks& hooks) noexcept;
+// The table as set last (so one entry can be set and the others kept).
+[[nodiscard]] FrameHooks frame_hooks() noexcept;
 
 // Device methods (slots 0x270-0x288). `self` and the lists are unused.
 // A frame every `length` microseconds (0: a sixtieth). The period is how many

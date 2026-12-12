@@ -50,6 +50,10 @@
   V binary(u32 op, V a, V b);  // 4996
   V max_min(bool max, V a, V b);  // 5010
   V fmad(V a, V b, V c);  // 5026
+  bool rcp_quantized(const ir::Inst& inst);  // 5047 (Neo patch upstream/0101)
+  V rcp_rounded(V a, V r);  // 5101 (Neo patch upstream/0101)
+  bool use_native_half(const gfx10::Valu& v) const;
+  V half_arithmetic(std::string_view op, V a, V b, std::optional<V> acc);
   V f16_narrow(V f);  // 5046
   V f16_bits(V f, bool rtz);  // 5056
   V bfe(V a, V off, V width, bool signed_);  // 5132
@@ -126,7 +130,7 @@
   void smem(const ir::Inst& inst, resource::Site site);  // throws WhyErr  // 8187
   void descriptor_data(const ir::Inst& inst, resource::Site site);  // throws WhyErr  // 8422
   void code_smem(const ir::Inst& inst, const resource::Address& a);  // throws WhyErr  // 8702
-  V cbuffer_dword(V h, V a);  // 8745
+  V cbuffer_dword(V h, V a, std::optional<V> bias = std::nullopt);  // 8745
   std::vector<V> format_load(V h, V off, u8 format, u32 channels);  // throws WhyErr  // 8778
   V norm_quotient(V a, u32 w);  // 8944
   V exact_norm(V a, u32 w);  // 8994

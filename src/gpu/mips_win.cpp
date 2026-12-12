@@ -7,8 +7,11 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <thread>
 #include <mutex>
 #include <set>
 #include <string>
@@ -17,6 +20,8 @@
 #include "larp/gpu/descriptor.h"
 #include "larp/gpu/formats.h"
 #include "larp/gpu/frame.h"
+#include "larp/gpu/host.h"
+#include "larp/gpu/neo_card.h"
 
 namespace larp::gpu::mips {
 
@@ -349,6 +354,8 @@ struct Store {
       return;
     }
     limit = kept_limit(f.target, kept_cap());
+    // LarpCity Neo: nothing kept while the use is over the target (LARP_NEO_CARD_TRIM, common/0002).
+    limit = neo::card::kept_limit(limit, kept_cap().has_value(), f.used, f.target);
     trim_to_limit(frame);
     u64 gone = 0;
     for (const Going& g : going) gone += g.bytes;
@@ -407,6 +414,71 @@ std::atomic<u64> g_buffers{0};
 
 std::mutex g_ops_mu;
 std::vector<Op> g_ops;
+
+// Textures made ahead (neo): the submission's mips_send makes an op's textures that are not made yet
+// (Hosted::texture, a placed resource on the card) while the GPU waits for that submission. Two threads of ours make
+// them as the ops are queued instead; Hosted::texture's once makes each one once whoever asks first, so the
+// submission finds them made (or waits for the one being made, no longer than it would have taken itself).
+// LARP_NEO_PREMAKE=0: off.
+struct Premake {
+  std::mutex mu;
+  std::condition_variable wake;
+  std::deque<std::weak_ptr<Hosted>> work;
+};
+
+bool premake_on() {
+  static const bool on = [] {
+    const char* const v = std::getenv("LARP_NEO_PREMAKE");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+Premake* premake_pool() {
+  static Premake* const p = [] {
+    auto* const made = new Premake;  // lives as long as its threads: the process
+    for (int i = 0; i < 2; ++i) {
+      try {
+        std::thread([made] {
+          SetThreadDescription(GetCurrentThread(), L"larp-premake");
+          for (;;) {
+            std::shared_ptr<Hosted> h;
+            {
+              std::unique_lock lock(made->mu);
+              made->wake.wait(lock, [made] { return !made->work.empty(); });
+              h = made->work.front().lock();
+              made->work.pop_front();
+            }
+            if (h && h->made() == nullptr && !h->unmade()) (void)h->texture(texevents::Maker::Thread);
+          }
+        }).detach();
+      } catch (const std::system_error&) {
+      }
+    }
+    return made;
+  }();
+  return p;
+}
+
+void premake(const std::shared_ptr<Hosted>& h) {
+  if (!h || !premake_on() || h->made() != nullptr || h->unmade()) return;
+  // Only with the host's device: with none, Hosted::texture would settle the texture as never made.
+  const host::Host* const host = host::host();
+  if (host == nullptr || host->device == nullptr) return;
+  Premake* const p = premake_pool();
+  {
+    const std::lock_guard lock(p->mu);
+    p->work.push_back(h);
+  }
+  p->wake.notify_one();
+}
+
+void premake_ops(const std::vector<Op>& ops) {
+  for (const Op& op : ops) {
+    premake(op.into);
+    premake(op.from);
+  }
+}
 
 std::atomic<u64> g_given_up{0};
 
@@ -715,6 +787,7 @@ void exchange(u64 handle, const Record& r, u32 first, std::shared_ptr<const Shap
   shows.handle = handle;
   shows.into = hosted;
   ops.push_back(std::move(shows));
+  premake_ops(ops);
   const std::lock_guard lock(g_ops_mu);
   texevents::handle_shows(handle, r.key, first, std::move(shape), std::move(hosted));
   for (Op& op : ops) g_ops.push_back(std::move(op));
@@ -1401,6 +1474,8 @@ void landed(Destination into, bool ok) {
   if (r == nullptr) return;
   // Queued under the handles' lock, before a completion it allows.
   if (d.upload) {
+    premake(d.upload->into);
+    premake(d.upload->from);
     const std::lock_guard ops(g_ops_mu);
     g_ops.push_back(std::move(*d.upload));
   }
@@ -1494,6 +1569,7 @@ u64 hand_out_loaded(const Loaded& l) {
     // completion: a drain takes both or neither.
     if (!ops.empty()) {
       ops.back().handle = handle;
+      premake_ops(ops);
       const std::lock_guard queue(g_ops_mu);
       texevents::handle_shows(handle, key, 0, shape, hosted);
       for (Op& op : ops) g_ops.push_back(std::move(op));

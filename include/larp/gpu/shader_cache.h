@@ -83,7 +83,7 @@ void use_shader_cache(Path dir);
 // translations made for 32-lane hosts).
 inline constexpr std::string_view kConverter = "shader.dxil";
 inline constexpr std::string_view kQuadConverter = "shader-quad-mask.dxil";
-inline constexpr u32 kVersion = 2;
+inline constexpr u32 kVersion = 3;
 // The key's bytes before the container: the build, the host wave mode, the
 // diagnostics mark and the rules.
 inline constexpr usize kKeyed = 32 + 1 + 1 + 32;

@@ -48,6 +48,7 @@ u64 dispatched() noexcept { return counters::dispatched.load(kRelaxed); }
 // ---- Built, SlotTable ----
 
 void Built::reuse() {
+  constants.clear();
   made = false;
   prior = false;
   owed = 0;

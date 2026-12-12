@@ -504,6 +504,9 @@ struct Maker {
   static void set_filled(HostTexture& t, bool filled) { t.filled_ = filled; }
   static void set_casts(HostTexture& t, std::vector<u32> casts) { t.casts_ = std::move(casts); }
 };
+std::shared_ptr<HostTexture> texture_for_tests(ID3D12Resource* texture, u32 layout, std::optional<u32> rest) {
+  return rest ? Maker::own(texture, *rest) : Maker::make(texture, layout);
+}
 void reset_allocator() noexcept {
   std::lock_guard lock(g_allocator_mu);
   g_alloc.store(nullptr, std::memory_order_release);
