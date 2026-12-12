@@ -42,7 +42,12 @@ namespace larp::gpu::indirect {
 
 // The parts bound_split makes of a dispatch, the most groups of each, and the
 // bytes between them (draw_dispatch.h's kSplit/kPart/kPartBytes are these).
-inline constexpr u32 kSplit = 2;
+// Four parts hold the final gather at every render size the layer gives: 8
+// groups for each 16x16 tile are 153,920 at 2960x1664 and 259,200 at
+// 3840x2160, and a record over what the parts hold runs its first 65,535
+// groups alone (the clamp), so the tiles after them keep what they showed
+// before (upstream larp #716).
+inline constexpr u32 kSplit = 4;
 inline constexpr u32 kPart = 65'535;
 inline constexpr u64 kPartBytes = 12;
 // Bits of the clamp's `has_count`: one dispatch in parts.

@@ -121,12 +121,13 @@ TEST(draw_indirect_dispatch_clamped_in_parts) {
   St st;
   a.base = std::pair<u32, u32>{3, 1};
   CK(dr::execute_indirect_by(a, st, nullptr, dr::kIndirectDispatch, 12, 1, 0x1010, std::nullopt));
-  REQUIRE(a.execs.size() == 2);
-  CK((a.execs[0] == Exec{212, 1, 9, 0x300, -1, 0}));
-  CK((a.execs[1] == Exec{212, 1, 9, 0x300 + 12, -1, 0}));
-  REQUIRE(a.constants.size() == 3);
-  CK((a.constants[1] == std::tuple<u32, u32, u32>{3, 65'535, 1}));
-  CK((a.constants[2] == std::tuple<u32, u32, u32>{3, 0, 1}));
+  REQUIRE(a.execs.size() == 4);
+  REQUIRE(a.constants.size() == 5);
+  for (u32 part = 0; part < 4; ++part) {
+    CK((a.execs[part] == Exec{212, 1, 9, 0x300 + 12 * u64{part}, -1, 0}));
+    CK((a.constants[part] == std::tuple<u32, u32, u32>{3, 65'535 * part, 1}));
+  }
+  CK((a.constants[4] == std::tuple<u32, u32, u32>{3, 0, 1}));
   CK((st.sent.forgot == std::vector<std::pair<bool, u32>>{{true, 3}}));
   CK(st.host_pipeline == 0 && st.host_roots[0] == 5 && st.host_roots[1] == 0);
   CK(a.dispatched_ == 1 && a.drawn_ == 0);
@@ -136,8 +137,8 @@ TEST(draw_indirect_dispatch_clamped_in_parts) {
   st.host_pipeline = 7;
   st.host_roots[1] = 6;
   CK(dr::execute_indirect_by(a, st, nullptr, dr::kIndirectDispatch, 12, 1, 0x1010, std::nullopt));
-  REQUIRE(a.execs.size() == 3);
-  CK((a.execs[2] == Exec{212, 1, 1, 0x10, -1, 0}));
+  REQUIRE(a.execs.size() == 5);
+  CK((a.execs[4] == Exec{212, 1, 1, 0x10, -1, 0}));
   CK(st.host_pipeline == 7 && st.host_roots[1] == 6);
 }
 

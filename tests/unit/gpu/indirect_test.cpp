@@ -102,7 +102,7 @@ TEST(indirect_bound_split) {
   a.addresses = {0x1'0000, 0x2'0000};
   const auto split = in::bound_split_by(a, 7, 2, 0x40);
   CK(split.has_value() && split->first == 5 && split->second == 48);
-  CK(a.said.front() == "is24" && a.said.back() == "W");
+  CK(a.said.front() == "is48" && a.said.back() == "W");
   CK(a.said[a.said.size() - 3] == "U3." + std::to_string(0x2'0000 + 48) && a.said[a.said.size() - 2] == "D1");
   Asks none;
   none.has_clamp = false;

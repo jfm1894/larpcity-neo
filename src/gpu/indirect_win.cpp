@@ -12,6 +12,7 @@
 #include "larp/core/log.h"
 #include "larp/gpu/barriers.h"
 #include "larp/gpu/draw.h"
+#include "larp/gpu/draw_dispatch.h"
 #include "larp/gpu/host.h"
 #include "larp/gpu/host_list.h"
 #include "larp/gpu/list.h"
@@ -23,6 +24,9 @@
 #include <d3dcommon.h>
 
 namespace larp::gpu::indirect {
+
+// What the clamp writes is what the draws execute.
+static_assert(kSplit == draw::kSplit && kPart == draw::kPart && kPartBytes == draw::kPartBytes);
 
 namespace {
 
